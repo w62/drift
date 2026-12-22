@@ -1,0 +1,44 @@
+[
+  {
+    "id": "n_mxyw1ap1_6v4po",
+    "content": "hello again",
+    "tags": [],
+    "pinned": false,
+    "createdAt": "2026-12-22T15:58:05.413673+00:00",
+    "updatedAt": "2026-12-22T15:58:05.413673+00:00"
+  },
+  {
+    "id": "n_mxyw0ox5_ra0ql",
+    "content": "Welcome to **Drift** — a fast, keyboard-first stream for fragmented thoughts.\n- Press `n` to capture a note, and `Ctrl+S` (or `Alt+Enter`) to save\n- Type any #tag to auto-categorize and filter with `Tab` or `t`\n- Press `/` anytime to search, `b` to export/import, or `?` for help\n#welcome #tips",
+    "tags": [
+      "#tag",
+      "#welcome",
+      "#tips"
+    ],
+    "pinned": true,
+    "createdAt": "2026-12-22T15:53:37.193221+00:00",
+    "updatedAt": "2026-12-22T15:53:37.193221+00:00"
+  },
+  {
+    "id": "n_mxyw0ox6_1xu1e",
+    "content": "Quick Rust snippet for debouncing or batching events:\n```rust\nuse std::time::{Duration, Instant};\nlet deadline = Instant::now() + Duration::from_millis(200);\nwhile Instant::now() < deadline { /* collect batch */ }\n```\n#dev #snippets",
+    "tags": [
+      "#dev",
+      "#snippets"
+    ],
+    "pinned": false,
+    "createdAt": "2026-12-22T15:15:37.193221+00:00",
+    "updatedAt": "2026-12-22T15:15:37.193221+00:00"
+  },
+  {
+    "id": "n_mxyw0ox6_7mqen",
+    "content": "Book recommendation from coffee chat: *The Art of Doing Science and Engineering* by Richard Hamming. Check out notes on style and taste in research. #reading #ideas",
+    "tags": [
+      "#reading",
+      "#ideas"
+    ],
+    "pinned": false,
+    "createdAt": "2026-12-22T12:57:37.193221+00:00",
+    "updatedAt": "2026-12-22T12:57:37.193221+00:00"
+  }
+]
