@@ -26,11 +26,12 @@
 //!    smooth partial-card clipping, O(viewport) allocation, and accurate screen
 //!    cursor positioning during inline edits.
 
-use crate::app::{App, AppMode, Filter};
+use crate::app::{App, AppMode};
 use crate::markdown::render_markdown;
-use crate::model::{Note, format_exact_time, format_relative_time};
 use crate::theme::Theme;
 use chrono::Utc;
+use drift_core::model::{Note, format_exact_time, format_relative_time};
+use drift_core::query::Filter;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
@@ -353,7 +354,7 @@ fn render_filter_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let pills = app.filter_pills();
     let active_idx = pills
         .iter()
-        .position(|p| p.filter == app.active_filter)
+        .position(|p| p.filter() == app.active_filter)
         .unwrap_or(0);
 
     // Measure pills so we can horizontally pan if there are many tags
@@ -387,7 +388,7 @@ fn render_filter_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     let mut used = if start_idx > 0 { 2 } else { 0 };
     for pill in pills.iter().skip(start_idx) {
-        let is_active = pill.filter == app.active_filter;
+        let is_active = pill.filter() == app.active_filter;
         let w = UnicodeWidthStr::width(pill.label.as_str()) + pill.count.to_string().len() + 4;
         if used + w > max_w && !spans.is_empty() {
             spans.push(Span::styled("›", Style::default().fg(theme.text_dim)));
@@ -922,7 +923,7 @@ fn render_tag_picker(
         .take(visible)
         .map(|(idx, pill)| {
             let is_sel = idx == selected;
-            let is_cur = pill.filter == app.active_filter;
+            let is_cur = pill.filter() == app.active_filter;
             let bg = if is_sel { theme.accent_bg } else { theme.surface };
             let fg = if is_sel { theme.accent_fg } else { theme.text };
             let marker = if is_cur { "● " } else { "  " };

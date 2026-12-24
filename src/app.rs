@@ -2,37 +2,25 @@
 //!
 //! [`App`] owns the canonical in-memory note list alongside all transient UI
 //! state (active [`AppMode`], [`Filter`], search query, selection/scroll
-//! indices, undo buffer, theme mode, and toast timer).
+//! indices, undo buffer, theme mode, external-sync file mtime tracker, and
+//! toast timer).
 //!
-//! # Architecture
-//! Drift follows a unidirectional Elm/TEA-style update loop:
-//! 1. [`crate::main`] reads a terminal [`KeyEvent`] and calls [`App::handle_key`].
-//! 2. [`App`] mutates state according to the current [`AppMode`] and persists
-//!    any note mutations immediately to `notes.json` via [`crate::storage::save_notes`].
-//! 3. [`crate::ui::draw`] renders the full frame purely from [`App`] (updating
-//!    `stream_scroll` only to keep `selected_idx` within the visible viewport).
-//! 4. Periodic ticks call [`App::tick`] to expire transient [`Toast`] banners.
+//! Domain operations (note creation, tag extraction, filtering/sorting,
+//! serialization, and backup export/import) are delegated directly to the
+//! shared [`drift_core`] crate so behavior stays identical between the desktop
+//! TUI and the iOS app.
 
+use crate::clipboard;
 use crate::editor::TextBuffer;
-use crate::model::{Note, extract_tags, word_count};
-use crate::storage;
 use crate::theme::ThemeMode;
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::HashMap;
+use drift_core::model::{Note, extract_tags};
+use drift_core::query::{self, Filter, FilterPill};
+use drift_core::storage;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-/// Active stream filter selected in the filter pill bar or tag picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Filter {
-    /// Show every note regardless of pin status or tags.
-    All,
-    /// Show only notes with `pinned == true`.
-    Pinned,
-    /// Show only notes containing the exact lowercase `#tag`.
-    Tag(String),
-}
+use std::time::{Duration, Instant, SystemTime};
 
 /// Interactive input mode controlling key routing and focus rings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,17 +70,6 @@ pub struct Toast {
     pub expires_at: Instant,
 }
 
-/// Display entry rendered in the horizontal filter bar and [`AppMode::TagPicker`].
-#[derive(Debug, Clone)]
-pub struct FilterPill {
-    /// Underlying filter value applied when selected.
-    pub filter: Filter,
-    /// Display text (`"All"`, `"Pinned"`, or `"#tag"`).
-    pub label: String,
-    /// Number of notes matching this pill across the full dataset.
-    pub count: usize,
-}
-
 /// Central application state container for the Drift TUI.
 pub struct App {
     /// Canonical list of all notes persisted to [`App::file_path`].
@@ -123,6 +100,10 @@ pub struct App {
     pub toast: Option<Toast>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl+C`).
     pub should_quit: bool,
+    /// Last observed modification timestamp of `file_path` for iCloud / external sync reload.
+    last_known_mtime: Option<SystemTime>,
+    /// Next wall-clock instant to check `file_path` metadata for external updates.
+    next_sync_check: Instant,
 }
 
 impl App {
@@ -136,6 +117,7 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let notes = storage::load_notes(&file_path).unwrap_or_default();
+        let last_known_mtime = file_mtime(&file_path);
 
         Self {
             notes,
@@ -152,6 +134,8 @@ impl App {
             last_deleted: None,
             toast: None,
             should_quit: false,
+            last_known_mtime,
+            next_sync_check: Instant::now() + Duration::from_secs(2),
         }
     }
 
@@ -164,107 +148,73 @@ impl App {
         });
     }
 
-    /// Periodic maintenance hook called on each event-loop tick to expire toasts.
+    /// Periodic maintenance hook called on each event-loop tick:
+    /// 1. Expires transient toast banners.
+    /// 2. Checks `file_path` every 2 seconds for external updates (such as
+    ///    iCloud Drive sync from iPhone 16) and reloads automatically when idle.
     pub fn tick(&mut self) {
+        let now = Instant::now();
         if let Some(ref toast) = self.toast
-            && Instant::now() >= toast.expires_at
+            && now >= toast.expires_at
         {
             self.toast = None;
         }
+
+        if now >= self.next_sync_check {
+            self.next_sync_check = now + Duration::from_secs(2);
+            if !matches!(self.mode, AppMode::Editing(_)) {
+                self.reload_if_changed_externally();
+            }
+        }
     }
 
-    /// Flush [`App::notes`] to disk, surfacing I/O errors via toast instead of panicking.
+    /// Reload `notes.json` if its filesystem `mtime` changed since our last read/write.
+    fn reload_if_changed_externally(&mut self) {
+        let current_mtime = file_mtime(&self.file_path);
+        if current_mtime.is_some()
+            && current_mtime != self.last_known_mtime
+            && let Ok(reloaded) = storage::load_notes(&self.file_path)
+        {
+            self.last_known_mtime = current_mtime;
+            if reloaded != self.notes {
+                self.notes = reloaded;
+                if let Filter::Tag(ref tag) = self.active_filter
+                    && !self.notes.iter().any(|n| n.tags.iter().any(|t| t == tag))
+                {
+                    self.active_filter = Filter::All;
+                }
+                self.clamp_selection();
+                self.show_toast("Synced external changes", 2500);
+            }
+        }
+    }
+
+    /// Flush [`App::notes`] to disk and refresh [`App::last_known_mtime`].
     fn persist(&mut self) {
-        if let Err(err) = storage::save_notes(&self.file_path, &self.notes) {
-            self.show_toast(format!("Failed to save notes: {err}"), 4500);
+        match storage::save_notes(&self.file_path, &self.notes) {
+            Ok(()) => {
+                self.last_known_mtime = file_mtime(&self.file_path);
+            }
+            Err(err) => {
+                self.show_toast(format!("Failed to save notes: {err}"), 4500);
+            }
         }
     }
 
     /// Sum whitespace-delimited word counts across all stored notes.
     pub fn total_words(&self) -> usize {
-        self.notes.iter().map(|n| word_count(&n.content)).sum()
+        query::total_words(&self.notes)
     }
 
-    /// Aggregate `#tag` frequencies across all notes, ordered by descending
-    /// frequency and then lexicographically by tag name.
-    pub fn tag_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for note in &self.notes {
-            for tag in &note.tags {
-                *counts.entry(tag.clone()).or_insert(0) += 1;
-            }
-        }
-        let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs
-    }
-
-    /// Build the ordered list of filter pills: `All`, `Pinned`, followed by
-    /// every distinct `#tag` from [`App::tag_counts`].
+    /// Build the ordered list of filter pills (`All`, `Pinned`, `#tags`).
     pub fn filter_pills(&self) -> Vec<FilterPill> {
-        let pinned_count = self.notes.iter().filter(|n| n.pinned).count();
-        let mut pills = vec![
-            FilterPill {
-                filter: Filter::All,
-                label: "All".to_string(),
-                count: self.notes.len(),
-            },
-            FilterPill {
-                filter: Filter::Pinned,
-                label: "Pinned".to_string(),
-                count: pinned_count,
-            },
-        ];
-        for (tag, count) in self.tag_counts() {
-            pills.push(FilterPill {
-                filter: Filter::Tag(tag.clone()),
-                label: tag,
-                count,
-            });
-        }
-        pills
+        query::filter_pills(&self.notes)
     }
 
     /// Compute the visible stream by applying [`App::active_filter`] and
-    /// [`App::search_query`], sorted with pinned notes first and then
-    /// reverse-chronologically by `createdAt`.
+    /// [`App::search_query`], sorted pinned-first then reverse-chronologically.
     pub fn filtered_notes(&self) -> Vec<Note> {
-        let q = self.search_query.trim().to_lowercase();
-        let mut filtered: Vec<Note> = self
-            .notes
-            .iter()
-            .filter(|note| {
-                match &self.active_filter {
-                    Filter::All => {}
-                    Filter::Pinned => {
-                        if !note.pinned {
-                            return false;
-                        }
-                    }
-                    Filter::Tag(tag) => {
-                        if !note.tags.iter().any(|t| t == tag) {
-                            return false;
-                        }
-                    }
-                }
-                if !q.is_empty() {
-                    let in_content = note.content.to_lowercase().contains(&q);
-                    let in_tags = note.tags.iter().any(|t| t.contains(&q));
-                    if !in_content && !in_tags {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        filtered.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.created_timestamp_ms().cmp(&a.created_timestamp_ms()))
-        });
-        filtered
+        query::filtered_notes(&self.notes, &self.active_filter, &self.search_query)
     }
 
     /// Clamp [`App::selected_idx`] so it always points inside the current
@@ -283,9 +233,7 @@ impl App {
         self.filtered_notes().get(self.selected_idx).cloned()
     }
 
-    /// Commit [`App::capture_buf`] as a new note at the head of [`App::notes`],
-    /// persist to disk, clear the capture buffer, and follow the new note if
-    /// visible under the active filter.
+    /// Commit [`App::capture_buf`] as a new note at the head of [`App::notes`].
     pub fn add_note(&mut self) {
         let raw = self.capture_buf.text();
         let trimmed = raw.trim();
@@ -300,7 +248,6 @@ impl App {
         self.capture_buf.clear();
         self.persist();
 
-        // Select the newly created note if visible in current filter
         if let Some(pos) = self.filtered_notes().iter().position(|n| n.id == new_id) {
             self.selected_idx = pos;
         } else {
@@ -309,8 +256,7 @@ impl App {
         self.show_toast("Note saved", 2500);
     }
 
-    /// Toggle the pinned flag on the selected note and keep selection anchored
-    /// to that note after re-sorting.
+    /// Toggle the pinned flag on the selected note and follow it after re-sorting.
     pub fn toggle_pin_selected(&mut self) {
         let Some(target) = self.selected_note() else {
             return;
@@ -347,8 +293,7 @@ impl App {
         self.mode = AppMode::Editing(target.id);
     }
 
-    /// Save [`App::edit_buf`] back into the note matching `id`, re-extracting
-    /// `#tags` and bumping `updatedAt`. Rejects empty/whitespace-only edits.
+    /// Save [`App::edit_buf`] back into the note matching `id`.
     pub fn save_edit(&mut self, id: &str) {
         let raw = self.edit_buf.text();
         let trimmed = raw.trim();
@@ -374,9 +319,7 @@ impl App {
         self.edit_buf.clear();
     }
 
-    /// Remove the selected note, stash it in [`App::last_deleted`] for undo,
-    /// auto-resetting an active `#tag` filter to [`Filter::All`] if no remaining
-    /// notes carry that tag.
+    /// Remove the selected note and stash it in [`App::last_deleted`] for undo.
     pub fn delete_selected(&mut self) {
         let Some(target) = self.selected_note() else {
             return;
@@ -386,7 +329,6 @@ impl App {
         };
         let removed = self.notes.remove(idx);
 
-        // If active tag filter no longer has any notes, reset to All
         if let Filter::Tag(ref tag) = self.active_filter {
             let still_exists = self.notes.iter().any(|n| n.tags.iter().any(|t| t == tag));
             if !still_exists {
@@ -403,8 +345,7 @@ impl App {
         self.show_toast("Note deleted · Press u to undo", 5000);
     }
 
-    /// Re-insert the most recently deleted note at its original index and
-    /// persist to disk.
+    /// Re-insert the most recently deleted note at its original index.
     pub fn undo_delete(&mut self) {
         let Some(deleted) = self.last_deleted.take() else {
             self.show_toast("Nothing to undo", 2000);
@@ -427,14 +368,13 @@ impl App {
         let Some(target) = self.selected_note() else {
             return;
         };
-        match storage::copy_to_clipboard(&target.content) {
+        match clipboard::copy_to_clipboard(&target.content) {
             Ok(()) => self.show_toast("Copied to clipboard", 2500),
             Err(err) => self.show_toast(err, 3500),
         }
     }
 
-    /// Advance (`forward == true`) or rewind (`forward == false`) through
-    /// [`App::filter_pills`], wrapping around at either end.
+    /// Advance (`forward == true`) or rewind (`forward == false`) through filter pills.
     pub fn cycle_filter(&mut self, forward: bool) {
         let pills = self.filter_pills();
         if pills.is_empty() {
@@ -442,20 +382,19 @@ impl App {
         }
         let cur = pills
             .iter()
-            .position(|p| p.filter == self.active_filter)
+            .position(|p| p.filter() == self.active_filter)
             .unwrap_or(0);
         let next = if forward {
             (cur + 1) % pills.len()
         } else {
             (cur + pills.len() - 1) % pills.len()
         };
-        self.active_filter = pills[next].filter.clone();
+        self.active_filter = pills[next].filter();
         self.selected_idx = 0;
         self.stream_scroll = 0;
     }
 
-    /// Apply `filter`, toggling back to [`Filter::All`] when selecting the
-    /// already-active non-`All` filter.
+    /// Apply `filter`, toggling back to [`Filter::All`] if already active.
     pub fn set_filter(&mut self, filter: Filter) {
         if self.active_filter == filter && filter != Filter::All {
             self.active_filter = Filter::All;
@@ -467,10 +406,6 @@ impl App {
     }
 
     /// Recognize save chords (`Ctrl+S`, `Alt+Enter`, `Ctrl+Enter`).
-    ///
-    /// Supporting both `Ctrl+S` and `Alt+Enter` alongside `Ctrl+Enter` ensures
-    /// reliable saving even in terminal emulators that do not distinguish
-    /// `Ctrl+Enter` from plain `Enter`.
     fn is_save_shortcut(key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -481,10 +416,8 @@ impl App {
         }
     }
 
-    /// Top-level keyboard event router: intercepts global `Ctrl+C` first, then
-    /// delegates to the handler matching [`App::mode`].
+    /// Top-level keyboard event router: intercepts `Ctrl+C`, then delegates by mode.
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Global Ctrl+C quit
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
             return;
@@ -560,7 +493,7 @@ impl App {
                 let pills = self.filter_pills();
                 let current = pills
                     .iter()
-                    .position(|p| p.filter == self.active_filter)
+                    .position(|p| p.filter() == self.active_filter)
                     .unwrap_or(0);
                 self.mode = AppMode::TagPicker { selected: current };
             }
@@ -677,8 +610,7 @@ impl App {
         }
     }
 
-    /// Execute one of the four backup/export actions (`0`: Markdown all,
-    /// `1`: Markdown filtered, `2`: JSON backup, `3`: open JSON import prompt).
+    /// Execute one of the four backup/export actions.
     fn run_backup_action(&mut self, idx: usize) {
         match idx {
             0 => {
@@ -804,7 +736,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(pill) = pills.get(selected) {
-                    self.set_filter(pill.filter.clone());
+                    self.set_filter(pill.filter());
                 }
                 self.mode = AppMode::Normal;
             }
@@ -821,6 +753,11 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Read the last-modified timestamp of `path`, returning `None` if unavailable.
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
 }
 
 #[cfg(test)]

@@ -1,0 +1,4 @@
+module DriftCoreFFI {
+    header "drift_core.h"
+    export *
+}

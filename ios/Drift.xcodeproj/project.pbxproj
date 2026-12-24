@@ -1,0 +1,322 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		D00000010000000000000001 /* DriftApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000001 /* DriftApp.swift */; };
+		D00000010000000000000002 /* DriftCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000002 /* DriftCoreBridge.swift */; };
+		D00000010000000000000003 /* NoteStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000003 /* NoteStore.swift */; };
+		D00000010000000000000004 /* DriftTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000004 /* DriftTheme.swift */; };
+		D00000010000000000000005 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000005 /* ContentView.swift */; };
+		D00000010000000000000006 /* CaptureSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000006 /* CaptureSheet.swift */; };
+		D00000010000000000000007 /* NoteCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000007 /* NoteCardView.swift */; };
+		D00000010000000000000008 /* BackupSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000008 /* BackupSheet.swift */; };
+		D00000010000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D10000010000000000000009 /* Assets.xcassets */; };
+		D00000010000000000000010 /* DriftCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = D10000010000000000000010 /* DriftCore.xcframework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		D10000010000000000000000 /* Drift.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Drift.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D10000010000000000000001 /* DriftApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriftApp.swift; sourceTree = "<group>"; };
+		D10000010000000000000002 /* DriftCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriftCoreBridge.swift; sourceTree = "<group>"; };
+		D10000010000000000000003 /* NoteStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteStore.swift; sourceTree = "<group>"; };
+		D10000010000000000000004 /* DriftTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriftTheme.swift; sourceTree = "<group>"; };
+		D10000010000000000000005 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		D10000010000000000000006 /* CaptureSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureSheet.swift; sourceTree = "<group>"; };
+		D10000010000000000000007 /* NoteCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteCardView.swift; sourceTree = "<group>"; };
+		D10000010000000000000008 /* BackupSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSheet.swift; sourceTree = "<group>"; };
+		D10000010000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		D10000010000000000000010 /* DriftCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = DriftCore.xcframework; path = Frameworks/DriftCore.xcframework; sourceTree = "<group>"; };
+		D10000010000000000000011 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		D10000010000000000000012 /* Drift.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Drift.entitlements; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		D20000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D00000010000000000000010 /* DriftCore.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		D30000010000000000000000 = {
+			isa = PBXGroup;
+			children = (
+				D30000010000000000000001 /* Drift */,
+				D30000010000000000000006 /* Frameworks */,
+				D30000010000000000000007 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D30000010000000000000001 /* Drift */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000001 /* DriftApp.swift */,
+				D10000010000000000000011 /* Info.plist */,
+				D10000010000000000000012 /* Drift.entitlements */,
+				D10000010000000000000009 /* Assets.xcassets */,
+				D30000010000000000000002 /* Bridge */,
+				D30000010000000000000003 /* Services */,
+				D30000010000000000000004 /* Theme */,
+				D30000010000000000000005 /* Views */,
+			);
+			path = Drift;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000002 /* Bridge */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000002 /* DriftCoreBridge.swift */,
+			);
+			path = Bridge;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000003 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000003 /* NoteStore.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000004 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000004 /* DriftTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000005 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000005 /* ContentView.swift */,
+				D10000010000000000000006 /* CaptureSheet.swift */,
+				D10000010000000000000007 /* NoteCardView.swift */,
+				D10000010000000000000008 /* BackupSheet.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000006 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000010 /* DriftCore.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		D30000010000000000000007 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D10000010000000000000000 /* Drift.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		D40000010000000000000001 /* Drift */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D60000010000000000000002 /* Build configuration list for PBXNativeTarget "Drift" */;
+			buildPhases = (
+				D50000010000000000000001 /* Sources */,
+				D20000010000000000000001 /* Frameworks */,
+				D50000010000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Drift;
+			productName = Drift;
+			productReference = D10000010000000000000000 /* Drift.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		D70000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					D40000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = D60000010000000000000001 /* Build configuration list for PBXProject "Drift" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = D30000010000000000000000;
+			productRefGroup = D30000010000000000000007 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				D40000010000000000000001 /* Drift */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		D50000010000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D00000010000000000000009 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D50000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D00000010000000000000001 /* DriftApp.swift in Sources */,
+				D00000010000000000000002 /* DriftCoreBridge.swift in Sources */,
+				D00000010000000000000003 /* NoteStore.swift in Sources */,
+				D00000010000000000000004 /* DriftTheme.swift in Sources */,
+				D00000010000000000000005 /* ContentView.swift in Sources */,
+				D00000010000000000000006 /* CaptureSheet.swift in Sources */,
+				D00000010000000000000007 /* NoteCardView.swift in Sources */,
+				D00000010000000000000008 /* BackupSheet.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		D80000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		D80000010000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		D80000010000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Drift/Drift.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Drift/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.drift.notes;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D80000010000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Drift/Drift.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Drift/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.drift.notes;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		D60000010000000000000001 /* Build configuration list for PBXProject "Drift" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D80000010000000000000001 /* Debug */,
+				D80000010000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D60000010000000000000002 /* Build configuration list for PBXNativeTarget "Drift" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D80000010000000000000003 /* Debug */,
+				D80000010000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = D70000010000000000000001 /* Project object */;
+}

@@ -12,8 +12,8 @@
 //! `(visual_row, visual_col)` cell coordinate expected by Ratatui's
 //! `Frame::set_cursor_position`.
 
-use crate::model::{char_count, word_count};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use drift_core::model::{char_count, word_count};
 use unicode_width::UnicodeWidthChar;
 
 /// Multi-line text buffer supporting Emacs/standard cursor navigation, word

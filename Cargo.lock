@@ -238,10 +238,18 @@ dependencies = [
  "arboard",
  "chrono",
  "crossterm",
+ "drift-core",
  "ratatui",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "drift-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
  "serde",
  "serde_json",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

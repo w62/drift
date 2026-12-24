@@ -10,7 +10,7 @@
 //! - First-run starter notes ([`seed_notes`])
 //!
 //! JSON field names intentionally preserve camelCase (`createdAt`, `updatedAt`)
-//! for compatibility with Drift JSON backup files.
+//! for compatibility across the Mac TUI, iOS app, and JSON backups.
 
 use chrono::{DateTime, Datelike, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,8 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// A single note entry in the Drift stream.
 ///
 /// Timestamps are stored as RFC 3339 UTC strings (`createdAt`, `updatedAt`) so
-/// notes remain timezone-independent on disk and can be converted to the user's
-/// local timezone at render or export time.
+/// notes remain timezone-independent across synced devices and are converted to
+/// the local timezone at render or export time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Note {
     /// Stable unique identifier in the form `n_<base36_ms>_<base36_suffix>`.
@@ -90,7 +90,6 @@ pub fn generate_id() -> String {
     let millis = Utc::now().timestamp_millis().max(0) as u64;
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id() as u64;
-    // Mix seq, pid, and subsec nanos for collision-free suffixes
     let nanos = Utc::now().timestamp_subsec_nanos() as u64;
     let mix = seq
         .wrapping_mul(6364136223846793005)
@@ -114,9 +113,6 @@ fn to_base36(mut n: u64) -> String {
 
 /// Replace fenced code blocks (`` ```...``` ``) and inline code spans
 /// (`` `...` ``) with single spaces before tag scanning.
-///
-/// This prevents hex colors (e.g. `#0f1115`), preprocessor directives, or
-/// shell/CSS comments inside code from being misclassified as note tags.
 fn strip_code_spans(text: &str) -> String {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -161,12 +157,8 @@ fn strip_code_spans(text: &str) -> String {
 
 /// Extract unique lowercase `#tags` from `text`, preserving first-seen order.
 ///
-/// Implementation details:
-/// 1. Fenced and inline code spans are stripped via [`strip_code_spans`].
-/// 2. A `#` begins a valid tag only at the start of text, after whitespace, or
-///    after `(` (so URL fragments like `https://example.com#anchor` are ignored).
-/// 3. Tag bodies must start with an ASCII alphanumeric character and may
-///    continue with ASCII alphanumerics, `_`, or `-`.
+/// Fenced and inline code spans are stripped before scanning so hex colors or
+/// code comments are never misclassified as note tags.
 pub fn extract_tags(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -215,14 +207,6 @@ pub fn char_count(text: &str) -> usize {
 }
 
 /// Format an RFC 3339 timestamp relative to `now`.
-///
-/// Buckets match Drift's original UX:
-/// - `< 45s`: `"Just now"`
-/// - `< 60m`: `"<N>m ago"`
-/// - `< 24h`: `"<N>h ago"`
-/// - `1d`: `"Yesterday"`
-/// - `< 7d`: `"<N>d ago"`
-/// - Older: local `"Mon D"` in the current year, or `"Mon D, YYYY"` otherwise.
 pub fn format_relative_time(iso: &str, now: DateTime<Utc>) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
         return iso.to_string();
@@ -279,9 +263,9 @@ pub fn seed_notes() -> Vec<Note> {
     let t3 = (now - Duration::hours(3)).to_rfc3339();
 
     let c1 = "Welcome to **Drift** — a fast, keyboard-first stream for fragmented thoughts.\n\
-        - Press `n` to capture a note, and `Ctrl+S` (or `Alt+Enter`) to save\n\
-        - Type any #tag to auto-categorize and filter with `Tab` or `t`\n\
-        - Press `/` anytime to search, `b` to export/import, or `?` for help\n\
+        - Capture notes instantly on Mac TUI (`n`) or iPhone (`+`)\n\
+        - Type any #tag to auto-categorize and filter your stream\n\
+        - Notes persist as `notes.json` and sync seamlessly via iCloud Drive\n\
         #welcome #tips"
         .to_string();
 

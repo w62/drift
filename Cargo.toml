@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/drift-core"]
+resolver = "2"
+
 [package]
 name = "drift"
 version = "0.1.0"
@@ -7,7 +11,6 @@ edition = "2024"
 arboard = "3"
 chrono = { version = "0.4", features = ["serde"] }
 crossterm = "0.28"
+drift-core = { path = "crates/drift-core" }
 ratatui = "0.29"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 unicode-width = "0.2"
