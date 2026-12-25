@@ -400,14 +400,19 @@ Options:
 
 ## Development, Testing & Rustdoc
 
-```bash
+```zsh
 # Run all unit, FFI, two-client sync integration, and Ratatui TestBackend snapshot tests
 cargo test --workspace
 
 # Enforce zero Clippy warnings across all workspace crates and test targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build and open full Rustdoc (including private implementation details)
+# Verify Rustdoc with warnings denied for each crate
+cargo rustdoc -p drift-core -- --document-private-items -D warnings
+cargo rustdoc -p drift-sync -- --document-private-items -D warnings
+cargo rustdoc -p drift -- --document-private-items -D warnings
+
+# Build and open full workspace Rustdoc (including private implementation details)
 cargo doc --workspace --no-deps --document-private-items --open
 
 # Build optimized release binaries (target/release/drift and target/release/drift-sync)
