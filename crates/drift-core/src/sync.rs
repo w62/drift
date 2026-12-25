@@ -1,8 +1,8 @@
 //! Local-first per-note sync protocol and Last-Write-Wins (LWW) merge engine.
 //!
 //! # Protocol (`POST /sync`)
-//! Drift uses a single stateless delta endpoint shared across the Rust TUI,
-//! native macOS app, and future Android/iOS clients:
+//! Drift uses a single stateless delta endpoint shared across the Rust TUI
+//! and any future Android/iOS clients:
 //!
 //! 1. **Client -> Server ([`SyncRequest`])**:
 //!    - `since`: optional RFC 3339 cursor from the previous successful sync.

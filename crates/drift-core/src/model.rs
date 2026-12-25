@@ -295,9 +295,9 @@ pub fn seed_notes() -> Vec<Note> {
     let t3 = (now - Duration::hours(3)).to_rfc3339();
 
     let c1 = "Welcome to **Drift** — a fast, local-first stream for fragmented thoughts.\n\
-        - Capture notes instantly in the terminal TUI (`n`) or native macOS app (`Cmd+N`)\n\
-        - Type any #tag to auto-categorize and filter your stream\n\
-        - Sync across desktop, macOS, and future mobile apps via `drift-sync`\n\
+        - Press `n` to capture a note, and `Ctrl+S` (or `Alt+Enter`) to save\n\
+        - Type any #tag to auto-categorize and filter with `Tab` or `t`\n\
+        - Press `s` to sync across devices via `drift-sync`, or `?` for help\n\
         #welcome #tips"
         .to_string();
 

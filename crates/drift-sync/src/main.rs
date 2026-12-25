@@ -1,22 +1,40 @@
 //! Lightweight Axum + SQLite sync server for Drift.
 //!
-//! `drift-sync` exposes a minimal, platform-agnostic HTTP API shared across
-//! Drift's desktop TUI, native macOS app, and future Android/iOS clients:
+//! `drift-sync` exposes a minimal, platform-agnostic HTTP API designed for
+//! Drift's desktop TUI and any future mobile clients (Android, iOS):
 //!
 //! - `GET /health` — liveness probe returning `{ "status": "ok", "notes": <active_count> }`
-//! - `POST /sync` — stateless delta sync accepting [`drift_core::sync::SyncRequest`]
-//!   and returning [`drift_core::sync::SyncResponse`].
+//! - `POST /sync` — stateless delta synchronization accepting
+//!   [`drift_core::sync::SyncRequest`] and returning
+//!   [`drift_core::sync::SyncResponse`].
+//!
+//! # Persistence & SQLite Design
+//! Notes are stored in a single SQLite table (`notes`) configured in WAL mode
+//! (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) for crash
+//! durability and non-blocking readers:
+//!
+//! - `id TEXT PRIMARY KEY` — stable client-generated base-36 note ID
+//! - `content`, `tags_json`, `pinned`, `created_at`, `updated_at`, `deleted_at`
+//! - `server_updated_ms INTEGER NOT NULL` (indexed) — authoritative server UTC
+//!   epoch millisecond timestamp recorded whenever a row is inserted or updated
 //!
 //! # Conflict Resolution & Clock-Skew Safety
-//! Incoming notes are merged per-ID inside a SQLite transaction using
-//! [`drift_core::sync::should_replace`] (Last-Write-Wins on
-//! `max(updatedAt, deletedAt)` with deterministic tie-breaking). Every row also
-//! tracks `server_updated_ms` (stamped with the server's monotonic UTC clock on
-//! write) so `since` delta queries never drop notes due to client clock skew.
+//! Every `POST /sync` call executes inside a single SQLite transaction:
+//! 1. Each incoming note is normalized (`tags` re-extracted from `content`) and
+//!    compared against any existing row via [`drift_core::sync::should_replace`]
+//!    (per-note Last-Write-Wins on `max(updatedAt, deletedAt)` with
+//!    deterministic tie-breaking).
+//! 2. Winning rows are upserted with `server_updated_ms = now_ms`.
+//! 3. Delta queries filter on `server_updated_ms >= parse_timestamp_ms(since) - 5_000`,
+//!    meaning a client whose device clock lags behind other devices will still
+//!    have its newly uploaded notes stamped with the server's current clock so
+//!    other clients never miss them on subsequent delta pulls.
 //!
 //! # Authentication
 //! When `--token <SECRET>` or `DRIFT_SYNC_TOKEN` is configured, `POST /sync`
-//! requires `Authorization: Bearer <SECRET>` (compared in constant time).
+//! requires `Authorization: Bearer <SECRET>` verified via [`constant_time_eq`].
+//! `GET /health` remains unauthenticated so container/uptime probes can monitor
+//! liveness without holding credentials.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -34,14 +52,18 @@ use std::sync::{Arc, Mutex};
 /// rows so concurrent in-flight writes near the boundary are never missed.
 const SERVER_DELTA_CUSHION_MS: i64 = 5_000;
 
-/// Shared server state holding the SQLite connection and optional bearer token.
+/// Shared Axum router state holding the mutex-guarded SQLite connection and
+/// optional Bearer authentication secret.
 #[derive(Clone)]
 struct ServerState {
     db: Arc<Mutex<Connection>>,
     token: Option<String>,
 }
 
-/// CLI / environment configuration parsed on startup.
+/// Runtime server configuration resolved from CLI flags and environment variables.
+///
+/// Precedence: CLI flags override environment variables, which override built-in
+/// defaults (`127.0.0.1:8787`, `drift-sync.db`, no auth token).
 struct Config {
     bind: String,
     db_path: PathBuf,
@@ -49,10 +71,13 @@ struct Config {
 }
 
 impl Config {
+    /// Parse `--bind`/`DRIFT_SYNC_BIND`, `--db`/`DRIFT_SYNC_DB`, and
+    /// `--token`/`DRIFT_SYNC_TOKEN`. Exits cleanly on `-h`/`--help`.
     fn from_args_and_env() -> Self {
         let mut bind = std::env::var("DRIFT_SYNC_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
-        let mut db_path =
-            PathBuf::from(std::env::var("DRIFT_SYNC_DB").unwrap_or_else(|_| "drift-sync.db".into()));
+        let mut db_path = PathBuf::from(
+            std::env::var("DRIFT_SYNC_DB").unwrap_or_else(|_| "drift-sync.db".into()),
+        );
         let mut token = std::env::var("DRIFT_SYNC_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -97,7 +122,8 @@ impl Config {
     }
 }
 
-/// Initialize the SQLite schema (WAL mode for concurrency & durability).
+/// Initialize the SQLite database in WAL mode and ensure the `notes` table and
+/// `idx_notes_server_updated_ms` index exist.
 fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -117,7 +143,7 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Build the Axum [`Router`] for both production startup and integration tests.
+/// Assemble the Axum [`Router`] wiring `GET /health` and `POST /sync`.
 fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -125,12 +151,14 @@ fn build_router(state: ServerState) -> Router {
         .with_state(state)
 }
 
+/// JSON body returned by `GET /health`.
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     notes: i64,
 }
 
+/// `GET /health` handler returning active (non-tombstone) note count.
 async fn health(State(state): State<ServerState>) -> Result<Json<HealthResponse>, StatusCode> {
     let conn = state
         .db
@@ -147,7 +175,8 @@ async fn health(State(state): State<ServerState>) -> Result<Json<HealthResponse>
     }))
 }
 
-/// Constant-time string comparison for Bearer token verification.
+/// Constant-time byte-slice comparison used to verify Bearer tokens without
+/// leaking prefix match timing.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -159,6 +188,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Validate `Authorization: Bearer <token>` against `expected_token` when set.
 fn check_auth(headers: &HeaderMap, expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token else {
         return true;
@@ -172,13 +202,19 @@ fn check_auth(headers: &HeaderMap, expected_token: Option<&str>) -> bool {
     constant_time_eq(provided.trim().as_bytes(), expected.trim().as_bytes())
 }
 
+/// `POST /sync` handler: authenticates the caller, merges incoming notes inside
+/// a SQLite transaction via per-note LWW, and returns all server notes updated
+/// since the client's `since` cursor alongside the authoritative `serverTime`.
 async fn handle_sync(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, (StatusCode, String)> {
     if !check_auth(&headers, state.token.as_deref()) {
-        return Err((StatusCode::UNAUTHORIZED, "Invalid or missing bearer token".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing bearer token".into(),
+        ));
     }
 
     let mut conn = state
@@ -247,6 +283,7 @@ async fn handle_sync(
     }))
 }
 
+/// Map a 7-column `SELECT` row from `notes` into a domain [`Note`].
 fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     let tags_json: String = row.get(2)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -262,6 +299,7 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     })
 }
 
+/// Fetch a single note (active or tombstone) by primary key `id`.
 fn load_note_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Note>> {
     conn.query_row(
         "SELECT id, content, tags_json, pinned, created_at, updated_at, deleted_at
@@ -272,6 +310,8 @@ fn load_note_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Note>
     .optional()
 }
 
+/// Query all notes (including tombstones) modified at or after `since` minus
+/// `SERVER_DELTA_CUSHION_MS`, or the entire table when `since` is `None`.
 fn query_notes_since(conn: &Connection, since: Option<&str>) -> rusqlite::Result<Vec<Note>> {
     let cutoff = since
         .filter(|s| !s.trim().is_empty())
@@ -303,6 +343,8 @@ fn query_notes_since(conn: &Connection, since: Option<&str>) -> rusqlite::Result
     Ok(notes)
 }
 
+/// Entrypoint: parses configuration, opens/initializes SQLite, binds TCP, and
+/// serves until `Ctrl+C`.
 #[tokio::main]
 async fn main() {
     let cfg = Config::from_args_and_env();
@@ -344,6 +386,8 @@ async fn main() {
         .expect("server error");
 }
 
+/// Wait for `Ctrl+C` (`SIGINT`) so Axum drains in-flight requests and SQLite
+/// flushes cleanly before process exit.
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }

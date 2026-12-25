@@ -1,5 +1,5 @@
-//! Panic-safe C FFI layer exposing `drift-core` to Swift (macOS 27+) and future
-//! mobile clients.
+//! Panic-safe C FFI layer exposing `drift-core` to future native mobile clients
+//! (Android via JNI/NDK, iOS via C ABI).
 //!
 //! # Calling Convention & Memory Ownership
 //! - All input pointers are NUL-terminated UTF-8 C strings (`const char *`).
@@ -512,7 +512,7 @@ mod tests {
             let notes_str = serde_json::to_string(&seeded["data"]).unwrap();
             let c_notes = CString::new(notes_str).unwrap();
 
-            let c_content = CString::new("Hello from #macos27!").unwrap();
+            let c_content = CString::new("Hello from #drift-ffi!").unwrap();
             let added = take_json(drift_add_note(c_notes.as_ptr(), c_content.as_ptr()));
             assert_eq!(added["ok"], true);
             let id = added["data"]["note"]["id"].as_str().unwrap().to_string();

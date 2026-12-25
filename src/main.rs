@@ -4,7 +4,7 @@
 //! # Module overview
 //! - [`drift_core`]: Shared Rust core library (domain model with sync
 //!   tombstones, `#tag` extraction, search/filter/sort queries, JSON/Markdown
-//!   storage, LWW sync engine, and C FFI for the native macOS app).
+//!   storage, LWW sync engine, and C FFI for future mobile clients).
 //! - [`clipboard`]: Native desktop clipboard integration (`arboard` + `pbcopy`).
 //! - [`editor`]: Unicode-safe multi-line [`editor::TextBuffer`] with visual
 //!   line wrapping and cursor projection.
@@ -17,8 +17,8 @@
 //!
 //! # Syncing with `drift-sync`
 //! Pass `--sync-url http://127.0.0.1:8787` (or set `DRIFT_SYNC_URL` and
-//! `DRIFT_SYNC_TOKEN`) to synchronize notes automatically with the native
-//! macOS app and any future mobile clients.
+//! `DRIFT_SYNC_TOKEN`) to synchronize notes automatically with `drift-sync`
+//! and any other connected Drift devices.
 
 mod app;
 mod clipboard;

@@ -2,7 +2,7 @@
 name = "drift-sync"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight Axum + SQLite sync server for Drift clients (TUI, macOS, Android, iOS)"
+description = "Lightweight Axum + SQLite sync server for Drift clients (TUI and future mobile apps)"
 
 [dependencies]
 axum = "0.8"

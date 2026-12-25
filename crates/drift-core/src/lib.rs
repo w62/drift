@@ -1,5 +1,5 @@
-//! Shared Rust core library for Drift across desktop TUI, native macOS app,
-//! sync server, and future mobile clients.
+//! Shared Rust core library for Drift across the desktop TUI, `drift-sync`
+//! server, and future mobile clients (Android, iOS).
 //!
 //! `drift-core` encapsulates every platform-independent concern of Drift:
 //! - [`model`]: [`model::Note`] schema with tombstone support (`deletedAt`),
@@ -12,8 +12,8 @@
 //! - [`sync`]: Local-first per-note Last-Write-Wins (LWW) tombstone merge
 //!   engine, delta request/response types for `POST /sync`, and an optional
 //!   blocking HTTP sync client (`http-sync` feature).
-//! - [`ffi`]: Panic-safe `extern "C"` FFI boundary compiled into
-//!   `DriftCore.xcframework` for native Apple/mobile frontends.
+//! - [`ffi`]: Panic-safe `extern "C"` FFI boundary ready for future native
+//!   mobile frontends via C ABI / JNI.
 
 pub mod ffi;
 pub mod model;
