@@ -1,0 +1,44 @@
+[
+  {
+    "id": "n_my1qfrt1_y2k5o",
+    "content": "test again.",
+    "tags": [],
+    "pinned": false,
+    "createdAt": "2026-12-24T15:44:41.604961+00:00",
+    "updatedAt": "2026-12-24T15:44:41.604961+00:00"
+  },
+  {
+    "id": "n_my1qekkf_86osd",
+    "content": "Welcome to **Drift** — a fast, keyboard-first stream for fragmented thoughts.\n- Capture notes instantly on Mac TUI (`n`) or iPhone (`+`)\n- Type any #tag to auto-categorize and filter your stream\n- Notes persist as `notes.json` and sync seamlessly via iCloud Drive\n#welcome #tips",
+    "tags": [
+      "#tag",
+      "#welcome",
+      "#tips"
+    ],
+    "pinned": true,
+    "createdAt": "2026-12-24T15:39:45.567464+00:00",
+    "updatedAt": "2026-12-24T15:39:45.567464+00:00"
+  },
+  {
+    "id": "n_my1qekkg_itcj6",
+    "content": "Quick Rust snippet for debouncing or batching events:\n```rust\nuse std::time::{Duration, Instant};\nlet deadline = Instant::now() + Duration::from_millis(200);\nwhile Instant::now() < deadline { /* collect batch */ }\n```\n#dev #snippets",
+    "tags": [
+      "#dev",
+      "#snippets"
+    ],
+    "pinned": false,
+    "createdAt": "2026-12-24T15:01:45.567464+00:00",
+    "updatedAt": "2026-12-24T15:01:45.567464+00:00"
+  },
+  {
+    "id": "n_my1qekkg_oi49r",
+    "content": "Book recommendation from coffee chat: *The Art of Doing Science and Engineering* by Richard Hamming. Check out notes on style and taste in research. #reading #ideas",
+    "tags": [
+      "#reading",
+      "#ideas"
+    ],
+    "pinned": false,
+    "createdAt": "2026-12-24T12:43:45.567464+00:00",
+    "updatedAt": "2026-12-24T12:43:45.567464+00:00"
+  }
+]

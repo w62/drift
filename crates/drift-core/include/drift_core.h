@@ -36,25 +36,36 @@ char *drift_add_note(const char *notes_json, const char *content);
 char *drift_update_note(const char *notes_json, const char *id, const char *content);
 
 /**
- * Toggle `pinned` on the note matching `id`.
+ * Toggle `pinned` on the note matching `id` and bump `updatedAt`.
  */
 char *drift_toggle_pin(const char *notes_json, const char *id);
 
 /**
- * Delete the note matching `id`, returning `{ notes, removed, index }` for Undo.
+ * Soft-delete the note matching `id` (stamping `deletedAt` tombstone for sync).
  */
 char *drift_delete_note(const char *notes_json, const char *id);
 
 /**
- * Restore a previously deleted note at `index`.
+ * Restore a soft-deleted note matching `id` (clearing `deletedAt` and bumping `updatedAt`).
  */
-char *drift_restore_note(const char *notes_json, const char *note_json, size_t index);
+char *drift_restore_note(const char *notes_json, const char *id);
 
 /**
- * Filter, sort, and summarize notes for a wire filter (`"all"`, `"pinned"`, or `"#tag"`)
+ * Filter, sort, and summarize active notes for a wire filter (`"all"`, `"pinned"`, or `"#tag"`)
  * and case-insensitive search query.
  */
 char *drift_query_stream(const char *notes_json, const char *filter, const char *search_query);
+
+/**
+ * Build a `POST /sync` JSON request payload containing notes modified since `since`
+ * (pass NULL or empty string for an initial full sync).
+ */
+char *drift_build_sync_request(const char *notes_json, const char *since);
+
+/**
+ * Apply a `POST /sync` JSON response onto `notes_json` using per-note LWW merge.
+ */
+char *drift_apply_sync_response(const char *notes_json, const char *response_json);
 
 /**
  * Extract unique lowercase `#tags` from `content`, ignoring code spans.
@@ -77,12 +88,12 @@ char *drift_format_relative_time(const char *iso);
 char *drift_format_exact_time(const char *iso);
 
 /**
- * Format a JSON array of notes into a Markdown document string.
+ * Format active notes from `notes_json` into a Markdown document string.
  */
 char *drift_export_markdown(const char *notes_json);
 
 /**
- * Format a JSON array of notes into `{ "exportedAt": "...", "notes": [...] }`.
+ * Format active notes from `notes_json` into `{ "exportedAt": "...", "notes": [...] }`.
  */
 char *drift_export_json_backup(const char *notes_json);
 

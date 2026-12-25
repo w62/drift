@@ -1,4 +1,5 @@
-//! Panic-safe C FFI layer exposing `drift-core` to Swift/iOS.
+//! Panic-safe C FFI layer exposing `drift-core` to Swift (macOS 27+) and future
+//! mobile clients.
 //!
 //! # Calling Convention & Memory Ownership
 //! - All input pointers are NUL-terminated UTF-8 C strings (`const char *`).
@@ -15,11 +16,12 @@
 use crate::model::{
     Note, char_count, extract_tags, format_exact_time, format_relative_time, seed_notes, word_count,
 };
-use crate::query::{Filter, FilterPill, filter_pills, filtered_notes, total_words};
+use crate::query::{Filter, FilterPill, active_count, filter_pills, filtered_notes, total_words};
 use crate::storage::{
     format_json_backup, format_markdown_export, merge_json_backup, parse_notes_json,
     serialize_notes_json,
 };
+use crate::sync::{SyncResponse, apply_sync_response, build_sync_request};
 use chrono::Utc;
 use serde::Serialize;
 use std::ffi::{CStr, CString, c_char};
@@ -40,8 +42,7 @@ struct ErrEnvelope {
 /// Convert a nullable `const char *` into a borrowed Rust `&str`.
 ///
 /// # Safety
-/// `ptr` must either be null or point to a valid NUL-terminated C string that
-/// remains immutable for the duration of the FFI call.
+/// `ptr` must either be null or point to a valid NUL-terminated C string.
 unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err("Null pointer passed to drift-core FFI".to_string());
@@ -63,8 +64,8 @@ fn into_c_string(s: String) -> *mut c_char {
         .into_raw()
 }
 
-/// Serialize a `Result<T, String>` into `{ "ok": true, "data": ... }` or
-/// `{ "ok": false, "error": "..." }` and return an owned C string.
+/// Encode a `Result<T, String>` as `{ "ok": true, "data": ... }` or
+/// `{ "ok": false, "error": "..." }`.
 fn json_result<T: Serialize>(res: Result<T, String>) -> *mut c_char {
     let payload = match res {
         Ok(data) => serde_json::to_string(&OkEnvelope { ok: true, data })
@@ -87,11 +88,8 @@ fn ffi_guard<T: Serialize, F: FnOnce() -> Result<T, String> + std::panic::Unwind
 
 /// Free a string previously returned by any `drift_*` FFI function.
 ///
-/// Passing a null pointer is a safe no-op.
-///
 /// # Safety
-/// `ptr` must either be null or a pointer returned by a `drift_*` FFI function
-/// that has not yet been freed.
+/// `ptr` must either be null or an unfreed pointer returned by `drift_*`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drift_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -99,8 +97,8 @@ pub unsafe extern "C" fn drift_string_free(ptr: *mut c_char) {
     }
 }
 
-/// Parse raw `notes.json` text (or return first-run starter notes when `raw_json`
-/// is null or empty if `seed_if_empty` is `true`), backfilling missing `#tags`.
+/// Parse raw `notes.json` text (or return starter notes if `raw_json` is
+/// null/empty and `seed_if_empty` is `true`), backfilling missing `#tags`.
 ///
 /// # Safety
 /// `raw_json` must be null or a valid NUL-terminated UTF-8 string.
@@ -125,7 +123,7 @@ pub unsafe extern "C" fn drift_parse_or_seed_notes(
     })
 }
 
-/// Pretty-print a JSON array of notes using the exact canonical `notes.json` format.
+/// Pretty-print a JSON array of notes using the canonical `notes.json` format.
 ///
 /// # Safety
 /// `notes_json` must be a valid NUL-terminated UTF-8 JSON array of [`Note`]s.
@@ -145,8 +143,7 @@ struct AddNoteOut {
     note: Note,
 }
 
-/// Prepend a newly created note to `notes_json`, extracting `#tags` and
-/// assigning a unique ID and UTC timestamps.
+/// Prepend a newly created note to `notes_json`.
 ///
 /// # Safety
 /// `notes_json` and `content` must be valid NUL-terminated UTF-8 strings.
@@ -192,7 +189,7 @@ pub unsafe extern "C" fn drift_update_note(
             serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
         let target = notes
             .iter_mut()
-            .find(|n| n.id == id)
+            .find(|n| n.id == id && !n.is_deleted())
             .ok_or_else(|| "Note not found.".to_string())?;
         target.content = trimmed.to_string();
         target.tags = extract_tags(trimmed);
@@ -207,7 +204,7 @@ struct TogglePinOut {
     pinned: bool,
 }
 
-/// Toggle `pinned` on the note matching `id`.
+/// Toggle `pinned` on the note matching `id` and bump `updatedAt` for sync.
 ///
 /// # Safety
 /// `notes_json` and `id` must be valid NUL-terminated UTF-8 strings.
@@ -223,9 +220,10 @@ pub unsafe extern "C" fn drift_toggle_pin(
             serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
         let target = notes
             .iter_mut()
-            .find(|n| n.id == id)
+            .find(|n| n.id == id && !n.is_deleted())
             .ok_or_else(|| "Note not found.".to_string())?;
         target.pinned = !target.pinned;
+        target.updated_at = Utc::now().to_rfc3339();
         let pinned = target.pinned;
         Ok(TogglePinOut { notes, pinned })
     })
@@ -234,12 +232,12 @@ pub unsafe extern "C" fn drift_toggle_pin(
 #[derive(Serialize)]
 struct DeleteNoteOut {
     notes: Vec<Note>,
-    removed: Note,
-    index: usize,
+    #[serde(rename = "deletedId")]
+    deleted_id: String,
 }
 
-/// Remove the note matching `id`, returning the updated list alongside the
-/// removed note and its original index so callers can implement Undo.
+/// Soft-delete the note matching `id` by stamping `deletedAt` and `updatedAt`
+/// so deletions propagate across synced devices.
 ///
 /// # Safety
 /// `notes_json` and `id` must be valid NUL-terminated UTF-8 strings.
@@ -253,38 +251,38 @@ pub unsafe extern "C" fn drift_delete_note(
         let id = unsafe { cstr_to_str(id)? };
         let mut notes: Vec<Note> =
             serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
-        let index = notes
-            .iter()
-            .position(|n| n.id == id)
+        let target = notes
+            .iter_mut()
+            .find(|n| n.id == id && !n.is_deleted())
             .ok_or_else(|| "Note not found.".to_string())?;
-        let removed = notes.remove(index);
+        target.mark_deleted();
         Ok(DeleteNoteOut {
             notes,
-            removed,
-            index,
+            deleted_id: id.to_string(),
         })
     })
 }
 
-/// Re-insert a previously deleted note at `index` (clamped to the list length).
+/// Restore a soft-deleted note matching `id` (clearing `deletedAt` and bumping
+/// `updatedAt` so the restore syncs cleanly).
 ///
 /// # Safety
-/// `notes_json` and `note_json` must be valid NUL-terminated UTF-8 JSON strings.
+/// `notes_json` and `id` must be valid NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drift_restore_note(
     notes_json: *const c_char,
-    note_json: *const c_char,
-    index: usize,
+    id: *const c_char,
 ) -> *mut c_char {
     ffi_guard(|| {
         let raw_notes = unsafe { cstr_to_str(notes_json)? };
-        let raw_note = unsafe { cstr_to_str(note_json)? };
+        let id = unsafe { cstr_to_str(id)? };
         let mut notes: Vec<Note> =
             serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
-        let note: Note =
-            serde_json::from_str(raw_note).map_err(|e| format!("Invalid note JSON: {e}"))?;
-        let insert_at = index.min(notes.len());
-        notes.insert(insert_at, note);
+        let target = notes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .ok_or_else(|| "Note not found.".to_string())?;
+        target.restore();
         Ok(notes)
     })
 }
@@ -301,11 +299,7 @@ struct StreamQueryOut {
     effective_filter: String,
 }
 
-/// Filter, sort, and summarize `notes_json` for a given wire filter
-/// (`"all"`, `"pinned"`, or `"#tag"`) and search query.
-///
-/// Automatically falls back to `"all"` if an active `#tag` no longer exists in
-/// any note.
+/// Filter, sort, and summarize active notes for `filter` and `search_query`.
 ///
 /// # Safety
 /// All pointer arguments must be valid NUL-terminated UTF-8 strings.
@@ -324,7 +318,9 @@ pub unsafe extern "C" fn drift_query_stream(
 
         let mut active = Filter::from_wire(raw_filter);
         if let Filter::Tag(ref tag) = active
-            && !notes.iter().any(|n| n.tags.iter().any(|t| t == tag))
+            && !notes
+                .iter()
+                .any(|n| !n.is_deleted() && n.tags.iter().any(|t| t == tag))
         {
             active = Filter::All;
         }
@@ -335,9 +331,54 @@ pub unsafe extern "C" fn drift_query_stream(
             filtered,
             pills,
             total_words: total_words(&notes),
-            total_notes: notes.len(),
+            total_notes: active_count(&notes),
             effective_filter: active.to_wire(),
         })
+    })
+}
+
+/// Build a `POST /sync` JSON request payload from `notes_json` and an optional
+/// `since` cursor (`NULL` or empty string for full initial sync).
+///
+/// # Safety
+/// `notes_json` must be a valid NUL-terminated UTF-8 JSON array; `since` may be
+/// null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drift_build_sync_request(
+    notes_json: *const c_char,
+    since: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let raw_notes = unsafe { cstr_to_str(notes_json)? };
+        let notes: Vec<Note> =
+            serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
+        let since_opt = if since.is_null() {
+            None
+        } else {
+            let s = unsafe { cstr_to_str(since)? };
+            if s.trim().is_empty() { None } else { Some(s) }
+        };
+        Ok(build_sync_request(&notes, since_opt))
+    })
+}
+
+/// Apply a `POST /sync` JSON response onto `notes_json` using per-note LWW merge.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 JSON strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drift_apply_sync_response(
+    notes_json: *const c_char,
+    response_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let raw_notes = unsafe { cstr_to_str(notes_json)? };
+        let raw_resp = unsafe { cstr_to_str(response_json)? };
+        let notes: Vec<Note> =
+            serde_json::from_str(raw_notes).map_err(|e| format!("Invalid notes JSON: {e}"))?;
+        let resp: SyncResponse =
+            serde_json::from_str(raw_resp).map_err(|e| format!("Invalid sync response: {e}"))?;
+        Ok(apply_sync_response(&notes, &resp))
     })
 }
 
@@ -398,7 +439,7 @@ pub unsafe extern "C" fn drift_format_exact_time(iso: *const c_char) -> *mut c_c
     })
 }
 
-/// Export `notes_json` as a Markdown document string.
+/// Export active notes from `notes_json` as a Markdown document string.
 ///
 /// # Safety
 /// `notes_json` must be a valid NUL-terminated UTF-8 JSON array of [`Note`]s.
@@ -412,7 +453,7 @@ pub unsafe extern "C" fn drift_export_markdown(notes_json: *const c_char) -> *mu
     })
 }
 
-/// Export `notes_json` as a `{ "exportedAt": "...", "notes": [...] }` backup string.
+/// Export active notes from `notes_json` as `{ "exportedAt": "...", "notes": [...] }`.
 ///
 /// # Safety
 /// `notes_json` must be a valid NUL-terminated UTF-8 JSON array of [`Note`]s.
@@ -464,34 +505,46 @@ mod tests {
     }
 
     #[test]
-    fn ffi_end_to_end_lifecycle() {
+    fn ffi_end_to_end_lifecycle_with_tombstones_and_sync() {
         unsafe {
             let seeded = take_json(drift_parse_or_seed_notes(std::ptr::null(), true));
             assert_eq!(seeded["ok"], true);
             let notes_str = serde_json::to_string(&seeded["data"]).unwrap();
             let c_notes = CString::new(notes_str).unwrap();
 
-            let c_content = CString::new("Hello from #iphone16!").unwrap();
+            let c_content = CString::new("Hello from #macos27!").unwrap();
             let added = take_json(drift_add_note(c_notes.as_ptr(), c_content.as_ptr()));
             assert_eq!(added["ok"], true);
             let id = added["data"]["note"]["id"].as_str().unwrap().to_string();
             let updated_notes = serde_json::to_string(&added["data"]["notes"]).unwrap();
 
             let c_updated = CString::new(updated_notes).unwrap();
-            let c_filter = CString::new("#iphone16").unwrap();
-            let c_empty = CString::new("").unwrap();
-            let queried = take_json(drift_query_stream(
-                c_updated.as_ptr(),
-                c_filter.as_ptr(),
-                c_empty.as_ptr(),
-            ));
-            assert_eq!(queried["ok"], true);
-            assert_eq!(queried["data"]["filtered"].as_array().unwrap().len(), 1);
-
-            let c_id = CString::new(id).unwrap();
+            let c_id = CString::new(id.clone()).unwrap();
             let deleted = take_json(drift_delete_note(c_updated.as_ptr(), c_id.as_ptr()));
             assert_eq!(deleted["ok"], true);
-            assert_eq!(deleted["data"]["notes"].as_array().unwrap().len(), 3);
+            // Tombstone stays in array (len 4), but query returns only 3 active notes
+            let after_del_str = serde_json::to_string(&deleted["data"]["notes"]).unwrap();
+            let c_after_del = CString::new(after_del_str).unwrap();
+            let c_all = CString::new("all").unwrap();
+            let c_empty = CString::new("").unwrap();
+            let queried = take_json(drift_query_stream(
+                c_after_del.as_ptr(),
+                c_all.as_ptr(),
+                c_empty.as_ptr(),
+            ));
+            assert_eq!(queried["data"]["totalNotes"], 3);
+
+            // Restore clears tombstone
+            let restored = take_json(drift_restore_note(c_after_del.as_ptr(), c_id.as_ptr()));
+            assert_eq!(restored["ok"], true);
+            let restored_str = serde_json::to_string(&restored["data"]).unwrap();
+            let c_restored = CString::new(restored_str).unwrap();
+            let req = take_json(drift_build_sync_request(
+                c_restored.as_ptr(),
+                std::ptr::null(),
+            ));
+            assert_eq!(req["ok"], true);
+            assert_eq!(req["data"]["notes"].as_array().unwrap().len(), 4);
         }
     }
 }

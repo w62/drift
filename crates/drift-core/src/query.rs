@@ -1,8 +1,8 @@
 //! Shared filtering, tag aggregation, and stream sorting queries.
 //!
-//! Used identically by the Ratatui desktop frontend and the SwiftUI iOS client
-//! (via [`crate::ffi`]) so both platforms display identical ordering, filter
-//! pills, and search results.
+//! All query functions automatically exclude soft-deleted sync tombstones
+//! (`note.is_deleted()`), so UI frontends only see active notes while
+//! tombstones remain preserved in storage for multi-device sync propagation.
 
 use crate::model::{Note, word_count};
 use serde::{Deserialize, Serialize};
@@ -11,11 +11,11 @@ use std::collections::HashMap;
 /// Active stream filter selected in the filter pill bar or tag picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Filter {
-    /// Show every note regardless of pin status or tags.
+    /// Show every active note regardless of pin status or tags.
     All,
-    /// Show only notes with `pinned == true`.
+    /// Show only active notes with `pinned == true`.
     Pinned,
-    /// Show only notes containing the exact lowercase `#tag`.
+    /// Show only active notes containing the exact lowercase `#tag`.
     Tag(String),
 }
 
@@ -49,7 +49,7 @@ pub struct FilterPill {
     pub id: String,
     /// Human-readable display label (`"All"`, `"Pinned"`, or `"#tag"`).
     pub label: String,
-    /// Number of notes matching this pill across the full dataset.
+    /// Number of active notes matching this pill across the dataset.
     pub count: usize,
 }
 
@@ -60,11 +60,16 @@ impl FilterPill {
     }
 }
 
-/// Aggregate `#tag` frequencies across `notes`, sorted by descending count and
-/// then alphabetically by tag name.
+/// Count active (non-deleted) notes in `notes`.
+pub fn active_count(notes: &[Note]) -> usize {
+    notes.iter().filter(|n| !n.is_deleted()).count()
+}
+
+/// Aggregate `#tag` frequencies across active notes, sorted by descending count
+/// and then alphabetically by tag name.
 pub fn tag_counts(notes: &[Note]) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for note in notes {
+    for note in notes.iter().filter(|n| !n.is_deleted()) {
         for tag in &note.tags {
             *counts.entry(tag.clone()).or_insert(0) += 1;
         }
@@ -74,15 +79,18 @@ pub fn tag_counts(notes: &[Note]) -> Vec<(String, usize)> {
     pairs
 }
 
-/// Build the ordered list of filter pills: `All`, `Pinned`, followed by every
-/// distinct `#tag` from [`tag_counts`].
+/// Build the ordered list of filter pills (`All`, `Pinned`, `#tags`) over active notes.
 pub fn filter_pills(notes: &[Note]) -> Vec<FilterPill> {
-    let pinned_count = notes.iter().filter(|n| n.pinned).count();
+    let active_total = active_count(notes);
+    let pinned_count = notes
+        .iter()
+        .filter(|n| !n.is_deleted() && n.pinned)
+        .count();
     let mut pills = vec![
         FilterPill {
             id: "all".to_string(),
             label: "All".to_string(),
-            count: notes.len(),
+            count: active_total,
         },
         FilterPill {
             id: "pinned".to_string(),
@@ -100,18 +108,25 @@ pub fn filter_pills(notes: &[Note]) -> Vec<FilterPill> {
     pills
 }
 
-/// Sum whitespace-delimited word counts across `notes`.
+/// Sum whitespace-delimited word counts across active notes.
 pub fn total_words(notes: &[Note]) -> usize {
-    notes.iter().map(|n| word_count(&n.content)).sum()
+    notes
+        .iter()
+        .filter(|n| !n.is_deleted())
+        .map(|n| word_count(&n.content))
+        .sum()
 }
 
-/// Filter `notes` by `active_filter` and case-insensitive `search_query`,
-/// returning matches sorted with pinned notes first and then reverse-chronologically.
+/// Filter active notes by `active_filter` and case-insensitive `search_query`,
+/// returning matches sorted pinned-first and then reverse-chronologically.
 pub fn filtered_notes(notes: &[Note], active_filter: &Filter, search_query: &str) -> Vec<Note> {
     let q = search_query.trim().to_lowercase();
     let mut filtered: Vec<Note> = notes
         .iter()
         .filter(|note| {
+            if note.is_deleted() {
+                return false;
+            }
             match active_filter {
                 Filter::All => {}
                 Filter::Pinned => {

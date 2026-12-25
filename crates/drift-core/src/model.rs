@@ -1,7 +1,7 @@
 //! Core domain model and pure note-processing utilities.
 //!
-//! This module defines the [`Note`] record persisted to `notes.json` along with
-//! stateless helpers for:
+//! This module defines the [`Note`] record persisted to `notes.json` and synced
+//! across devices, along with stateless helpers for:
 //! - Collision-resistant base-36 ID generation ([`generate_id`])
 //! - Code-aware `#tag` extraction ([`extract_tags`])
 //! - Word and character counting ([`word_count`], [`char_count`])
@@ -9,8 +9,10 @@
 //!   ([`format_relative_time`], [`format_exact_time`])
 //! - First-run starter notes ([`seed_notes`])
 //!
-//! JSON field names intentionally preserve camelCase (`createdAt`, `updatedAt`)
-//! for compatibility across the Mac TUI, iOS app, and JSON backups.
+//! # Sync Tombstones
+//! Deletions are represented as soft-delete tombstones (`deletedAt: Some(...)`)
+//! rather than immediate hard removals so multi-device sync can propagate
+//! deletions deterministically without resurrecting deleted notes.
 
 use chrono::{DateTime, Datelike, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,9 +25,9 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A single note entry in the Drift stream.
 ///
-/// Timestamps are stored as RFC 3339 UTC strings (`createdAt`, `updatedAt`) so
-/// notes remain timezone-independent across synced devices and are converted to
-/// the local timezone at render or export time.
+/// Timestamps are stored as RFC 3339 UTC strings (`createdAt`, `updatedAt`,
+/// `deletedAt`) so notes remain timezone-independent across synced devices and
+/// are converted to the local timezone at render or export time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Note {
     /// Stable unique identifier in the form `n_<base36_ms>_<base36_suffix>`.
@@ -44,10 +46,14 @@ pub struct Note {
     /// Last modification timestamp formatted as RFC 3339 UTC.
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
+    /// Soft-delete tombstone timestamp (RFC 3339 UTC) when deleted, or `None`
+    /// when active. Omitted from JSON when `None` for clean backward compatibility.
+    #[serde(rename = "deletedAt", default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
 }
 
 impl Note {
-    /// Construct a new unpinned note from raw user input.
+    /// Construct a new unpinned active note from raw user input.
     ///
     /// Leading and trailing whitespace is trimmed, `#tags` are extracted
     /// automatically via [`extract_tags`], and both `created_at` and
@@ -63,7 +69,13 @@ impl Note {
             pinned: false,
             created_at: now.clone(),
             updated_at: now,
+            deleted_at: None,
         }
+    }
+
+    /// Return `true` if this note is a soft-deleted sync tombstone.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
     }
 
     /// Return `true` if the note has been modified since its initial creation.
@@ -71,21 +83,47 @@ impl Note {
         !self.updated_at.is_empty() && self.updated_at != self.created_at
     }
 
-    /// Parse [`Note::created_at`] into Unix epoch milliseconds for sorting.
-    ///
-    /// Invalid or malformed timestamps fall back to `0` so sorting never panics.
+    /// Mark this note as soft-deleted at the current UTC instant, bumping
+    /// `updated_at` so sync propagates the tombstone to other devices.
+    pub fn mark_deleted(&mut self) {
+        let now = Utc::now().to_rfc3339();
+        self.deleted_at = Some(now.clone());
+        self.updated_at = now;
+    }
+
+    /// Clear a soft-delete tombstone and bump `updated_at` so an undo
+    /// propagates cleanly across synced devices.
+    pub fn restore(&mut self) {
+        self.deleted_at = None;
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+
+    /// Parse [`Note::created_at`] into Unix epoch milliseconds for stream sorting.
     pub fn created_timestamp_ms(&self) -> i64 {
-        DateTime::parse_from_rfc3339(&self.created_at)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0)
+        parse_timestamp_ms(&self.created_at)
+    }
+
+    /// Return the latest mutation timestamp (`max(updatedAt, deletedAt)`) in
+    /// Unix epoch milliseconds for Last-Write-Wins sync resolution.
+    pub fn effective_timestamp_ms(&self) -> i64 {
+        let updated = parse_timestamp_ms(&self.updated_at);
+        let deleted = self
+            .deleted_at
+            .as_deref()
+            .map(parse_timestamp_ms)
+            .unwrap_or(i64::MIN);
+        updated.max(deleted)
     }
 }
 
+/// Parse an RFC 3339 timestamp into Unix epoch milliseconds, returning `0` on error.
+pub fn parse_timestamp_ms(iso: &str) -> i64 {
+    DateTime::parse_from_rfc3339(iso)
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
+}
+
 /// Generate a unique note ID formatted as `n_<base36_ms>_<base36_suffix>`.
-///
-/// The suffix mixes an atomic LCG step (`ID_COUNTER`), sub-second nanoseconds,
-/// and the process ID modulo `36^5` (`60_466_176`) to avoid external RNG
-/// dependencies while staying collision-free across rapid calls and restarts.
 pub fn generate_id() -> String {
     let millis = Utc::now().timestamp_millis().max(0) as u64;
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -120,7 +158,6 @@ fn strip_code_spans(text: &str) -> String {
     let mut i = 0;
 
     while i < len {
-        // Fenced code block ```...```
         if i + 3 <= len && &bytes[i..i + 3] == b"```" {
             i += 3;
             while i < len {
@@ -134,7 +171,6 @@ fn strip_code_spans(text: &str) -> String {
             continue;
         }
 
-        // Inline code `...`
         if bytes[i] == b'`' {
             i += 1;
             while i < len && bytes[i] != b'`' {
@@ -156,9 +192,6 @@ fn strip_code_spans(text: &str) -> String {
 }
 
 /// Extract unique lowercase `#tags` from `text`, preserving first-seen order.
-///
-/// Fenced and inline code spans are stripped before scanning so hex colors or
-/// code comments are never misclassified as note tags.
 pub fn extract_tags(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -242,8 +275,7 @@ pub fn format_relative_time(iso: &str, now: DateTime<Utc>) -> String {
     }
 }
 
-/// Format an RFC 3339 timestamp as a human-readable local date and time
-/// (`"Mon D, YYYY, HH:MM"`) for card headers and Markdown exports.
+/// Format an RFC 3339 timestamp as a human-readable local date and time.
 pub fn format_exact_time(iso: &str) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
         return iso.to_string();
@@ -262,10 +294,10 @@ pub fn seed_notes() -> Vec<Note> {
     let t2 = (now - Duration::minutes(42)).to_rfc3339();
     let t3 = (now - Duration::hours(3)).to_rfc3339();
 
-    let c1 = "Welcome to **Drift** — a fast, keyboard-first stream for fragmented thoughts.\n\
-        - Capture notes instantly on Mac TUI (`n`) or iPhone (`+`)\n\
+    let c1 = "Welcome to **Drift** — a fast, local-first stream for fragmented thoughts.\n\
+        - Capture notes instantly in the terminal TUI (`n`) or native macOS app (`Cmd+N`)\n\
         - Type any #tag to auto-categorize and filter your stream\n\
-        - Notes persist as `notes.json` and sync seamlessly via iCloud Drive\n\
+        - Sync across desktop, macOS, and future mobile apps via `drift-sync`\n\
         #welcome #tips"
         .to_string();
 
@@ -290,6 +322,7 @@ pub fn seed_notes() -> Vec<Note> {
             pinned: true,
             created_at: t1.clone(),
             updated_at: t1,
+            deleted_at: None,
         },
         Note {
             id: generate_id(),
@@ -298,6 +331,7 @@ pub fn seed_notes() -> Vec<Note> {
             pinned: false,
             created_at: t2.clone(),
             updated_at: t2,
+            deleted_at: None,
         },
         Note {
             id: generate_id(),
@@ -306,6 +340,7 @@ pub fn seed_notes() -> Vec<Note> {
             pinned: false,
             created_at: t3.clone(),
             updated_at: t3,
+            deleted_at: None,
         },
     ]
 }

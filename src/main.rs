@@ -1,22 +1,24 @@
-//! Drift — a keyboard-first terminal UI (TUI) for fragmented notes.
+//! Drift — a keyboard-first terminal UI (TUI) for fragmented notes with
+//! local-first multi-device sync via `drift-sync`.
 //!
 //! # Module overview
-//! - [`drift_core`]: Shared Rust core library (domain model, `#tag` extraction,
-//!   search/filter/sort queries, JSON/Markdown storage, and C FFI for iOS).
+//! - [`drift_core`]: Shared Rust core library (domain model with sync
+//!   tombstones, `#tag` extraction, search/filter/sort queries, JSON/Markdown
+//!   storage, LWW sync engine, and C FFI for the native macOS app).
 //! - [`clipboard`]: Native desktop clipboard integration (`arboard` + `pbcopy`).
 //! - [`editor`]: Unicode-safe multi-line [`editor::TextBuffer`] with visual
 //!   line wrapping and cursor projection.
 //! - [`markdown`]: Zero-regex Markdown renderer producing width-wrapped
 //!   Ratatui `Line`s with syntax-styled code blocks, links, emphasis, and `#tags`.
 //! - [`theme`]: Semantic Dark and Light color palettes.
-//! - [`app`]: Application state machine, external-sync file watcher, and modal
+//! - [`app`]: Application state machine, background HTTP sync worker, and modal
 //!   keyboard dispatch.
 //! - [`ui`]: Ratatui layout, row-accurate virtual card scroller, and overlays.
 //!
-//! # iCloud Drive Sync
-//! Passing `--icloud` opens Drift's shared iCloud Drive document at
-//! `~/Library/Mobile Documents/iCloud~com~drift~notes/Documents/notes.json`,
-//! keeping notes continuously synchronized with Drift for iOS.
+//! # Syncing with `drift-sync`
+//! Pass `--sync-url http://127.0.0.1:8787` (or set `DRIFT_SYNC_URL` and
+//! `DRIFT_SYNC_TOKEN`) to synchronize notes automatically with the native
+//! macOS app and any future mobile clients.
 
 mod app;
 mod clipboard;
@@ -25,60 +27,92 @@ mod markdown;
 mod theme;
 mod ui;
 
-use app::App;
+use app::{App, SyncConfig};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use drift_core::storage;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Parse CLI arguments (`--icloud`, `-f`/`--file <path>`, positional `<path>`,
-/// or `-h`/`--help`), defaulting to `./notes.json`.
-fn parse_notes_path() -> PathBuf {
+struct CliOptions {
+    file_path: PathBuf,
+    sync_config: Option<SyncConfig>,
+}
+
+/// Parse CLI arguments and `DRIFT_SYNC_URL` / `DRIFT_SYNC_TOKEN` env vars.
+fn parse_cli() -> CliOptions {
+    let mut file_path = PathBuf::from("notes.json");
+    let mut sync_url = std::env::var("DRIFT_SYNC_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut sync_token = std::env::var("DRIFT_SYNC_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--icloud" => {
-                if let Some(path) = storage::icloud_notes_path() {
-                    return path;
-                }
-                eprintln!("Warning: could not resolve HOME for iCloud Drive; using ./notes.json");
-                return PathBuf::from("notes.json");
-            }
             "-f" | "--file" => {
                 if let Some(p) = args.next() {
-                    return PathBuf::from(p);
+                    file_path = PathBuf::from(p);
+                }
+            }
+            "--sync-url" => {
+                if let Some(url) = args.next() {
+                    sync_url = if url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(url)
+                    };
+                }
+            }
+            "--sync-token" => {
+                if let Some(tok) = args.next() {
+                    sync_token = if tok.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tok)
+                    };
                 }
             }
             "-h" | "--help" => {
                 println!("Drift — Keyboard-first fragmented notes TUI\n");
-                println!("Usage: drift [--icloud | --file <path>]\n");
+                println!("Usage: drift [--file <path>] [--sync-url <url>] [--sync-token <token>]\n");
                 println!("Options:");
-                println!("  --icloud           Sync notes via iCloud Drive (shared with Drift iOS)");
-                println!("  -f, --file <path>  Path to notes JSON file (default: notes.json)");
-                println!("  -h, --help         Show this help message");
+                println!("  -f, --file <path>      Path to local notes JSON file (default: notes.json)");
+                println!("  --sync-url <url>       Base URL of drift-sync server (env: DRIFT_SYNC_URL)");
+                println!("  --sync-token <token>   Bearer token for drift-sync (env: DRIFT_SYNC_TOKEN)");
+                println!("  -h, --help             Show this help message");
                 std::process::exit(0);
             }
             other if !other.starts_with('-') => {
-                return PathBuf::from(other);
+                file_path = PathBuf::from(other);
             }
             _ => {}
         }
     }
-    PathBuf::from("notes.json")
+
+    let sync_config = sync_url.map(|url| SyncConfig {
+        url,
+        token: sync_token,
+    });
+
+    CliOptions {
+        file_path,
+        sync_config,
+    }
 }
 
 /// Entrypoint: loads notes, enters raw alternate-screen mode, runs the UI loop,
 /// and unconditionally restores terminal state on exit.
 fn main() -> io::Result<()> {
-    let notes_path = parse_notes_path();
-    let mut app = App::load(notes_path);
+    let cli = parse_cli();
+    let mut app = App::load(cli.file_path, cli.sync_config);
 
     // Ensure terminal is cleanly restored even if a panic occurs
     let original_hook = std::panic::take_hook();

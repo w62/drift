@@ -1,14 +1,13 @@
-//! Application state machine, filtering/sorting queries, and keyboard dispatch.
-//!
-//! [`App`] owns the canonical in-memory note list alongside all transient UI
-//! state (active [`AppMode`], [`Filter`], search query, selection/scroll
-//! indices, undo buffer, theme mode, external-sync file mtime tracker, and
-//! toast timer).
+//! Application state machine, tombstone-aware mutations, background HTTP sync,
+//! and keyboard dispatch for the Drift terminal UI.
 //!
 //! Domain operations (note creation, tag extraction, filtering/sorting,
-//! serialization, and backup export/import) are delegated directly to the
-//! shared [`drift_core`] crate so behavior stays identical between the desktop
-//! TUI and the iOS app.
+//! tombstone deletion/restore, serialization, backup export/import, and
+//! Last-Write-Wins sync merging) are delegated to [`drift_core`].
+//!
+//! When `--sync-url` (or `DRIFT_SYNC_URL`) is configured, [`App`] performs
+//! non-blocking `POST /sync` round-trips on a worker thread so typing and
+//! scrolling never stall on network latency.
 
 use crate::clipboard;
 use crate::editor::TextBuffer;
@@ -17,10 +16,33 @@ use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use drift_core::model::{Note, extract_tags};
 use drift_core::query::{self, Filter, FilterPill};
-use drift_core::storage;
-use std::fs;
+use drift_core::storage::{self, SyncCursor};
+use drift_core::sync::{self, MergeOutcome};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+/// Optional remote sync server configuration (`--sync-url` / `--sync-token`).
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    /// Base URL of the `drift-sync` server (e.g. `http://127.0.0.1:8787`).
+    pub url: String,
+    /// Optional Bearer authentication token.
+    pub token: Option<String>,
+}
+
+/// Visual state of background synchronization shown in the TUI header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStatus {
+    /// No sync server configured (local-only mode).
+    LocalOnly,
+    /// A background `POST /sync` request is currently in flight.
+    Syncing,
+    /// Last sync succeeded.
+    Synced,
+    /// Last sync failed (network unreachable, auth error, etc.).
+    Error,
+}
 
 /// Interactive input mode controlling key routing and focus rings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,15 +74,6 @@ pub enum AppMode {
     Help,
 }
 
-/// Snapshot of the most recently deleted note for single-step undo (`u`).
-#[derive(Debug, Clone)]
-pub struct DeletedNote {
-    /// Complete removed [`Note`] record.
-    pub note: Note,
-    /// Original index inside [`App::notes`] so undo restores its exact slot.
-    pub index: usize,
-}
-
 /// Short-lived status banner displayed above the footer until `expires_at`.
 #[derive(Debug, Clone)]
 pub struct Toast {
@@ -70,13 +83,19 @@ pub struct Toast {
     pub expires_at: Instant,
 }
 
+/// Result returned from the background sync worker thread.
+struct SyncResultMsg {
+    outcome: Result<MergeOutcome, String>,
+    manual: bool,
+}
+
 /// Central application state container for the Drift TUI.
 pub struct App {
-    /// Canonical list of all notes persisted to [`App::file_path`].
+    /// Canonical list of all notes persisted to [`App::file_path`] (includes tombstones).
     pub notes: Vec<Note>,
     /// Path to the active `notes.json` storage file.
     pub file_path: PathBuf,
-    /// Directory where Markdown and JSON exports are written (parent of `file_path`).
+    /// Directory where Markdown and JSON exports are written.
     pub export_dir: PathBuf,
     /// Active case-insensitive search substring matched against content and tags.
     pub search_query: String,
@@ -94,22 +113,28 @@ pub struct App {
     pub stream_scroll: usize,
     /// Active color palette (`Dark` or `Light`).
     pub theme_mode: ThemeMode,
-    /// Most recently deleted note, restorable with `u`.
-    pub last_deleted: Option<DeletedNote>,
+    /// ID of the most recently soft-deleted note, restorable with `u`.
+    pub last_deleted_id: Option<String>,
     /// Currently visible floating toast notification, if any.
     pub toast: Option<Toast>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl+C`).
     pub should_quit: bool,
-    /// Last observed modification timestamp of `file_path` for iCloud / external sync reload.
-    last_known_mtime: Option<SystemTime>,
-    /// Next wall-clock instant to check `file_path` metadata for external updates.
-    next_sync_check: Instant,
+    /// Optional remote `drift-sync` server configuration.
+    pub sync_config: Option<SyncConfig>,
+    /// Current sync status indicator rendered in the header.
+    pub sync_status: SyncStatus,
+    /// Last server sync cursor persisted to `<notes>.sync.json`.
+    sync_cursor: SyncCursor,
+    /// Receiver for an in-flight background sync thread, if any.
+    sync_rx: Option<Receiver<SyncResultMsg>>,
+    /// Next scheduled periodic background sync instant.
+    next_auto_sync: Instant,
 }
 
 impl App {
-    /// Load notes from `file_path` (seeding starter notes if absent) and
-    /// initialize default UI state in Dark mode.
-    pub fn load(file_path: PathBuf) -> Self {
+    /// Load notes and sync cursor from `file_path`, optionally kicking off an
+    /// initial background sync when `sync_config` is provided.
+    pub fn load(file_path: PathBuf, sync_config: Option<SyncConfig>) -> Self {
         let export_dir = file_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -117,9 +142,14 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let notes = storage::load_notes(&file_path).unwrap_or_default();
-        let last_known_mtime = file_mtime(&file_path);
+        let sync_cursor = storage::load_sync_cursor(&file_path);
+        let initial_status = if sync_config.is_some() {
+            SyncStatus::Synced
+        } else {
+            SyncStatus::LocalOnly
+        };
 
-        Self {
+        let mut app = Self {
             notes,
             file_path,
             export_dir,
@@ -131,16 +161,24 @@ impl App {
             selected_idx: 0,
             stream_scroll: 0,
             theme_mode: ThemeMode::Dark,
-            last_deleted: None,
+            last_deleted_id: None,
             toast: None,
             should_quit: false,
-            last_known_mtime,
-            next_sync_check: Instant::now() + Duration::from_secs(2),
+            sync_config,
+            sync_status: initial_status,
+            sync_cursor,
+            sync_rx: None,
+            next_auto_sync: Instant::now() + Duration::from_secs(30),
+        };
+
+        if app.sync_config.is_some() {
+            app.trigger_sync(false);
         }
+
+        app
     }
 
-    /// Display a floating toast banner for `duration_ms` milliseconds,
-    /// replacing any previous toast immediately.
+    /// Display a floating toast banner for `duration_ms` milliseconds.
     pub fn show_toast(&mut self, msg: impl Into<String>, duration_ms: u64) {
         self.toast = Some(Toast {
             message: msg.into(),
@@ -150,8 +188,8 @@ impl App {
 
     /// Periodic maintenance hook called on each event-loop tick:
     /// 1. Expires transient toast banners.
-    /// 2. Checks `file_path` every 2 seconds for external updates (such as
-    ///    iCloud Drive sync from iPhone 16) and reloads automatically when idle.
+    /// 2. Polls any completed background sync response and merges it cleanly.
+    /// 3. Triggers periodic background sync every 30 seconds when configured.
     pub fn tick(&mut self) {
         let now = Instant::now();
         if let Some(ref toast) = self.toast
@@ -160,48 +198,106 @@ impl App {
             self.toast = None;
         }
 
-        if now >= self.next_sync_check {
-            self.next_sync_check = now + Duration::from_secs(2);
-            if !matches!(self.mode, AppMode::Editing(_)) {
-                self.reload_if_changed_externally();
-            }
-        }
-    }
-
-    /// Reload `notes.json` if its filesystem `mtime` changed since our last read/write.
-    fn reload_if_changed_externally(&mut self) {
-        let current_mtime = file_mtime(&self.file_path);
-        if current_mtime.is_some()
-            && current_mtime != self.last_known_mtime
-            && let Ok(reloaded) = storage::load_notes(&self.file_path)
+        // Poll completed background sync without blocking
+        if let Some(ref rx) = self.sync_rx
+            && let Ok(msg) = rx.try_recv()
         {
-            self.last_known_mtime = current_mtime;
-            if reloaded != self.notes {
-                self.notes = reloaded;
-                if let Filter::Tag(ref tag) = self.active_filter
-                    && !self.notes.iter().any(|n| n.tags.iter().any(|t| t == tag))
-                {
-                    self.active_filter = Filter::All;
-                }
-                self.clamp_selection();
-                self.show_toast("Synced external changes", 2500);
-            }
+            self.sync_rx = None;
+            self.apply_background_sync(msg);
+        }
+
+        if self.sync_config.is_some()
+            && self.sync_rx.is_none()
+            && !matches!(self.mode, AppMode::Editing(_))
+            && now >= self.next_auto_sync
+        {
+            self.trigger_sync(false);
         }
     }
 
-    /// Flush [`App::notes`] to disk and refresh [`App::last_known_mtime`].
-    fn persist(&mut self) {
-        match storage::save_notes(&self.file_path, &self.notes) {
-            Ok(()) => {
-                self.last_known_mtime = file_mtime(&self.file_path);
+    /// Spawn a background worker thread to run `POST /sync` against `drift-sync`.
+    pub fn trigger_sync(&mut self, manual: bool) {
+        let Some(cfg) = self.sync_config.clone() else {
+            if manual {
+                self.show_toast("Sync not configured (pass --sync-url)", 3000);
+            }
+            return;
+        };
+        if self.sync_rx.is_some() {
+            if manual {
+                self.show_toast("Sync already in progress...", 1800);
+            }
+            return;
+        }
+
+        self.sync_status = SyncStatus::Syncing;
+        self.next_auto_sync = Instant::now() + Duration::from_secs(30);
+        let snapshot = self.notes.clone();
+        let since = self.sync_cursor.last_sync_at.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let outcome = sync::sync_with_server(
+                &cfg.url,
+                cfg.token.as_deref(),
+                &snapshot,
+                since.as_deref(),
+            );
+            let _ = tx.send(SyncResultMsg { outcome, manual });
+        });
+    }
+
+    fn apply_background_sync(&mut self, msg: SyncResultMsg) {
+        match msg.outcome {
+            Ok(outcome) => {
+                // Re-merge with current `self.notes` in case local edits happened mid-flight
+                let (merged, applied) = sync::merge_notes(&self.notes, &outcome.notes);
+                self.notes = merged;
+                self.sync_cursor.last_sync_at = Some(outcome.server_time);
+                let _ = storage::save_sync_cursor(&self.file_path, &self.sync_cursor);
+                self.persist_only();
+                self.reconcile_active_filter();
+                self.clamp_selection();
+                self.sync_status = SyncStatus::Synced;
+
+                if applied > 0 {
+                    let noun = if applied == 1 { "update" } else { "updates" };
+                    self.show_toast(format!("Synced ({applied} remote {noun})"), 2500);
+                } else if msg.manual {
+                    self.show_toast("Up to date", 2000);
+                }
             }
             Err(err) => {
-                self.show_toast(format!("Failed to save notes: {err}"), 4500);
+                self.sync_status = SyncStatus::Error;
+                if msg.manual {
+                    self.show_toast(format!("Sync failed: {err}"), 4000);
+                }
             }
         }
     }
 
-    /// Sum whitespace-delimited word counts across all stored notes.
+    fn persist_only(&mut self) {
+        if let Err(err) = storage::save_notes(&self.file_path, &self.notes) {
+            self.show_toast(format!("Failed to save notes: {err}"), 4500);
+        }
+    }
+
+    /// Persist `notes.json` locally and queue an async sync when enabled.
+    fn persist_and_sync(&mut self) {
+        self.persist_only();
+        if self.sync_config.is_some() {
+            self.trigger_sync(false);
+        }
+    }
+
+    /// Count active (non-deleted) notes.
+    pub fn active_note_count(&self) -> usize {
+        query::active_count(&self.notes)
+    }
+
+    /// Sum whitespace-delimited word counts across active notes.
     pub fn total_words(&self) -> usize {
         query::total_words(&self.notes)
     }
@@ -212,9 +308,21 @@ impl App {
     }
 
     /// Compute the visible stream by applying [`App::active_filter`] and
-    /// [`App::search_query`], sorted pinned-first then reverse-chronologically.
+    /// [`App::search_query`], excluding tombstones.
     pub fn filtered_notes(&self) -> Vec<Note> {
         query::filtered_notes(&self.notes, &self.active_filter, &self.search_query)
+    }
+
+    fn reconcile_active_filter(&mut self) {
+        if let Filter::Tag(ref tag) = self.active_filter {
+            let still_exists = self
+                .notes
+                .iter()
+                .any(|n| !n.is_deleted() && n.tags.iter().any(|t| t == tag));
+            if !still_exists {
+                self.active_filter = Filter::All;
+            }
+        }
     }
 
     /// Clamp [`App::selected_idx`] so it always points inside the current
@@ -228,7 +336,6 @@ impl App {
         }
     }
 
-    /// Return a clone of the currently highlighted note in the filtered stream.
     fn selected_note(&self) -> Option<Note> {
         self.filtered_notes().get(self.selected_idx).cloned()
     }
@@ -246,7 +353,7 @@ impl App {
         let new_id = note.id.clone();
         self.notes.insert(0, note);
         self.capture_buf.clear();
-        self.persist();
+        self.persist_and_sync();
 
         if let Some(pos) = self.filtered_notes().iter().position(|n| n.id == new_id) {
             self.selected_idx = pos;
@@ -256,18 +363,23 @@ impl App {
         self.show_toast("Note saved", 2500);
     }
 
-    /// Toggle the pinned flag on the selected note and follow it after re-sorting.
+    /// Toggle `pinned` on the selected note and bump `updatedAt` for sync.
     pub fn toggle_pin_selected(&mut self) {
         let Some(target) = self.selected_note() else {
             return;
         };
         let target_id = target.id.clone();
         let mut now_pinned = false;
-        if let Some(note) = self.notes.iter_mut().find(|n| n.id == target_id) {
+        if let Some(note) = self
+            .notes
+            .iter_mut()
+            .find(|n| n.id == target_id && !n.is_deleted())
+        {
             note.pinned = !note.pinned;
+            note.updated_at = Utc::now().to_rfc3339();
             now_pinned = note.pinned;
         }
-        self.persist();
+        self.persist_and_sync();
         if let Some(pos) = self.filtered_notes().iter().position(|n| n.id == target_id) {
             self.selected_idx = pos;
         } else {
@@ -301,14 +413,18 @@ impl App {
             self.show_toast("Note cannot be empty.", 3000);
             return;
         }
-        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+        if let Some(note) = self
+            .notes
+            .iter_mut()
+            .find(|n| n.id == id && !n.is_deleted())
+        {
             note.content = trimmed.to_string();
             note.tags = extract_tags(trimmed);
             note.updated_at = Utc::now().to_rfc3339();
         }
         self.mode = AppMode::Normal;
         self.edit_buf.clear();
-        self.persist();
+        self.persist_and_sync();
         self.clamp_selection();
         self.show_toast("Note updated", 2500);
     }
@@ -319,42 +435,42 @@ impl App {
         self.edit_buf.clear();
     }
 
-    /// Remove the selected note and stash it in [`App::last_deleted`] for undo.
+    /// Soft-delete the selected note (stamping `deletedAt` tombstone for sync)
+    /// and record its ID for Undo (`u`).
     pub fn delete_selected(&mut self) {
         let Some(target) = self.selected_note() else {
             return;
         };
-        let Some(idx) = self.notes.iter().position(|n| n.id == target.id) else {
+        if let Some(note) = self
+            .notes
+            .iter_mut()
+            .find(|n| n.id == target.id && !n.is_deleted())
+        {
+            note.mark_deleted();
+            self.last_deleted_id = Some(target.id);
+        } else {
             return;
-        };
-        let removed = self.notes.remove(idx);
-
-        if let Filter::Tag(ref tag) = self.active_filter {
-            let still_exists = self.notes.iter().any(|n| n.tags.iter().any(|t| t == tag));
-            if !still_exists {
-                self.active_filter = Filter::All;
-            }
         }
 
-        self.last_deleted = Some(DeletedNote {
-            note: removed,
-            index: idx,
-        });
-        self.persist();
+        self.reconcile_active_filter();
+        self.persist_and_sync();
         self.clamp_selection();
         self.show_toast("Note deleted · Press u to undo", 5000);
     }
 
-    /// Re-insert the most recently deleted note at its original index.
+    /// Restore the most recently soft-deleted note and propagate via sync.
     pub fn undo_delete(&mut self) {
-        let Some(deleted) = self.last_deleted.take() else {
+        let Some(id) = self.last_deleted_id.take() else {
             self.show_toast("Nothing to undo", 2000);
             return;
         };
-        let id = deleted.note.id.clone();
-        let insert_at = deleted.index.min(self.notes.len());
-        self.notes.insert(insert_at, deleted.note);
-        self.persist();
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.restore();
+        } else {
+            self.show_toast("Nothing to undo", 2000);
+            return;
+        }
+        self.persist_and_sync();
         if let Some(pos) = self.filtered_notes().iter().position(|n| n.id == id) {
             self.selected_idx = pos;
         } else {
@@ -405,7 +521,6 @@ impl App {
         self.stream_scroll = 0;
     }
 
-    /// Recognize save chords (`Ctrl+S`, `Alt+Enter`, `Ctrl+Enter`).
     fn is_save_shortcut(key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -435,7 +550,6 @@ impl App {
         }
     }
 
-    /// Handle single-key navigation, filtering, and note actions in [`AppMode::Normal`].
     fn handle_normal_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let len = self.filtered_notes().len();
@@ -448,6 +562,7 @@ impl App {
             KeyCode::Char('/') => {
                 self.mode = AppMode::Search;
             }
+            KeyCode::Char('s') => self.trigger_sync(true),
             KeyCode::Char('j') | KeyCode::Down => {
                 if len > 0 && self.selected_idx + 1 < len {
                     self.selected_idx += 1;
@@ -526,7 +641,6 @@ impl App {
         }
     }
 
-    /// Handle text entry and save/exit bindings in [`AppMode::Capture`].
     fn handle_capture_key(&mut self, key: KeyEvent) {
         if Self::is_save_shortcut(key) {
             self.add_note();
@@ -539,7 +653,6 @@ impl App {
         self.capture_buf.handle_key(key);
     }
 
-    /// Handle inline text editing and save/cancel bindings in [`AppMode::Editing`].
     fn handle_edit_key(&mut self, key: KeyEvent, id: &str) {
         if Self::is_save_shortcut(key) {
             self.save_edit(id);
@@ -552,7 +665,6 @@ impl App {
         self.edit_buf.handle_key(key);
     }
 
-    /// Handle incremental search typing, apply (`Enter`/`Down`), and clear (`Esc`).
     fn handle_search_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -584,7 +696,6 @@ impl App {
         }
     }
 
-    /// Handle selection and numeric hotkeys (`1`–`4`) inside [`AppMode::BackupMenu`].
     fn handle_backup_menu_key(&mut self, key: KeyEvent, selected: usize) {
         const ITEM_COUNT: usize = 4;
         match key.code {
@@ -610,16 +721,15 @@ impl App {
         }
     }
 
-    /// Execute one of the four backup/export actions.
     fn run_backup_action(&mut self, idx: usize) {
         match idx {
             0 => {
                 self.mode = AppMode::Normal;
+                let active_count = self.active_note_count();
                 match storage::export_markdown(&self.notes, "all", &self.export_dir) {
                     Ok(path) => self.show_toast(
                         format!(
-                            "Exported {} notes -> {}",
-                            self.notes.len(),
+                            "Exported {active_count} notes -> {}",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ),
                         4000,
@@ -644,11 +754,11 @@ impl App {
             }
             2 => {
                 self.mode = AppMode::Normal;
+                let active_count = self.active_note_count();
                 match storage::export_json(&self.notes, &self.export_dir) {
                     Ok(path) => self.show_toast(
                         format!(
-                            "Exported {} notes -> {}",
-                            self.notes.len(),
+                            "Exported {active_count} notes -> {}",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ),
                         4000,
@@ -665,7 +775,6 @@ impl App {
         }
     }
 
-    /// Handle path input and merge execution inside [`AppMode::ImportPrompt`].
     fn handle_import_prompt_key(&mut self, key: KeyEvent, mut input: String) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -682,7 +791,7 @@ impl App {
                 let path = PathBuf::from(trimmed);
                 match storage::import_json(&path, &mut self.notes) {
                     Ok(added) => {
-                        self.persist();
+                        self.persist_and_sync();
                         self.clamp_selection();
                         let noun = if added == 1 { "note" } else { "notes" };
                         self.show_toast(format!("Imported {added} {noun}"), 3500);
@@ -712,7 +821,6 @@ impl App {
         }
     }
 
-    /// Handle vertical navigation and filter application inside [`AppMode::TagPicker`].
     fn handle_tag_picker_key(&mut self, key: KeyEvent, selected: usize) {
         let pills = self.filter_pills();
         let count = pills.len();
@@ -744,7 +852,6 @@ impl App {
         }
     }
 
-    /// Dismiss [`AppMode::Help`] on `Esc`, `?`, `q`, or `Enter`.
     fn handle_help_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
@@ -753,11 +860,6 @@ impl App {
             _ => {}
         }
     }
-}
-
-/// Read the last-modified timestamp of `path`, returning `None` if unavailable.
-fn file_mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok()?.modified().ok()
 }
 
 #[cfg(test)]
@@ -775,10 +877,10 @@ mod tests {
     }
 
     #[test]
-    fn crud_pin_filter_search_and_undo() {
+    fn crud_pin_filter_search_tombstone_and_undo() {
         let path = temp_notes_path("crud");
-        let mut app = App::load(path.clone());
-        assert_eq!(app.notes.len(), 3);
+        let mut app = App::load(path.clone(), None);
+        assert_eq!(app.active_note_count(), 3);
 
         // Add a note
         app.mode = AppMode::Capture;
@@ -786,7 +888,7 @@ mod tests {
             app.capture_buf.insert_char(ch);
         }
         app.add_note();
-        assert_eq!(app.notes.len(), 4);
+        assert_eq!(app.active_note_count(), 4);
         assert!(app.capture_buf.is_empty());
 
         // Search
@@ -808,13 +910,15 @@ mod tests {
         app.save_edit(&edit_id);
         assert_eq!(app.filtered_notes()[0].content, "Updated #rust-tui note");
 
-        // Delete & auto-reset empty tag filter, then Undo
+        // Soft-delete preserves tombstone in Vec, hides from active count, and resets empty tag filter
         app.delete_selected();
-        assert_eq!(app.notes.len(), 3);
+        assert_eq!(app.active_note_count(), 3);
+        assert_eq!(app.notes.len(), 4);
         assert_eq!(app.active_filter, Filter::All);
 
+        // Undo clears tombstone
         app.undo_delete();
-        assert_eq!(app.notes.len(), 4);
+        assert_eq!(app.active_note_count(), 4);
 
         let _ = fs::remove_file(&path);
     }

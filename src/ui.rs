@@ -26,7 +26,7 @@
 //!    smooth partial-card clipping, O(viewport) allocation, and accurate screen
 //!    cursor positioning during inline edits.
 
-use crate::app::{App, AppMode};
+use crate::app::{App, AppMode, SyncStatus};
 use crate::markdown::render_markdown;
 use crate::theme::Theme;
 use chrono::Utc;
@@ -123,7 +123,7 @@ fn render_header(
     filtered_count: usize,
     theme: &Theme,
 ) {
-    let total = app.notes.len();
+    let total = app.active_note_count();
     let words = app.total_words();
     let note_word = if total == 1 { "note" } else { "notes" };
     let stats = if filtered_count != total {
@@ -134,7 +134,7 @@ fn render_header(
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(33)])
+        .constraints([Constraint::Min(20), Constraint::Length(46)])
         .split(area);
 
     let left = Paragraph::new(vec![
@@ -158,8 +158,34 @@ fn render_header(
     ]);
     frame.render_widget(left, cols[0]);
 
+    let mut right_spans = Vec::new();
+    match app.sync_status {
+        SyncStatus::LocalOnly => {}
+        SyncStatus::Syncing => {
+            right_spans.push(Span::styled(
+                " [s] Syncing… ",
+                Style::default().fg(theme.accent).bg(theme.surface),
+            ));
+            right_spans.push(Span::raw(" "));
+        }
+        SyncStatus::Synced => {
+            right_spans.push(Span::styled(
+                " [s] Synced ",
+                Style::default().fg(theme.accent).bg(theme.surface),
+            ));
+            right_spans.push(Span::raw(" "));
+        }
+        SyncStatus::Error => {
+            right_spans.push(Span::styled(
+                " [s] Offline ",
+                Style::default().fg(theme.danger).bg(theme.surface),
+            ));
+            right_spans.push(Span::raw(" "));
+        }
+    }
+
     let theme_badge = format!(" [T] {} ", app.theme_mode.label());
-    let right = Paragraph::new(Line::from(vec![
+    right_spans.extend([
         Span::styled(
             " [b] Backup ",
             Style::default().fg(theme.text_muted).bg(theme.surface),
@@ -174,8 +200,8 @@ fn render_header(
             " [?] ",
             Style::default().fg(theme.text_muted).bg(theme.surface),
         ),
-    ]))
-    .alignment(Alignment::Right);
+    ]);
+    let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
     frame.render_widget(right, cols[1]);
 }
 
@@ -714,7 +740,7 @@ fn render_notes_stream(
 fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let text = match app.mode {
         AppMode::Normal => {
-            "n new · / search · j/k move · e edit · p pin · y copy · d del · u undo · Tab filter · t tags · b backup · q quit"
+            "n new · / search · j/k move · e edit · p pin · y copy · d del · u undo · s sync · Tab filter · b backup · q quit"
         }
         AppMode::Capture => "Ctrl+S / Alt+↵ save note · Enter newline · Esc return to stream",
         AppMode::Editing(_) => "Ctrl+S / Alt+↵ save changes · Enter newline · Esc cancel edit",
@@ -972,7 +998,7 @@ fn render_tag_picker(
 
 /// Render the keyboard-shortcuts reference modal (`?`).
 fn render_help_modal(frame: &mut Frame, container: Rect, theme: &Theme) {
-    let rect = centered_modal(container, 58, 19);
+    let rect = centered_modal(container, 58, 20);
     frame.render_widget(Clear, rect);
 
     let rows = [
@@ -986,6 +1012,7 @@ fn render_help_modal(frame: &mut Frame, container: Rect, theme: &Theme) {
         ("y / c", "Copy selected note to clipboard"),
         ("d / Delete", "Delete selected note (undoable)"),
         ("u", "Undo last deleted note"),
+        ("s", "Sync now with drift-sync server"),
         ("Tab / Shift+Tab", "Cycle filter pills (All, Pinned, #tags)"),
         ("1 / 2 / t", "Filter All / Pinned / open Tag Picker"),
         ("b", "Backup menu (Export MD/JSON, Import JSON)"),
@@ -1064,7 +1091,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!("drift_ui_{nanos}.json"));
-        let mut app = App::load(path.clone());
+        let mut app = App::load(path.clone(), None);
 
         // Normal dark mode
         let screen = render_snapshot(&mut app, 100, 36);

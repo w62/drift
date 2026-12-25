@@ -1,16 +1,12 @@
-//! Disk persistence, iCloud Drive path discovery, and Markdown/JSON backups.
+//! Local disk persistence, sync-state sidecar storage, and Markdown/JSON backups.
 //!
-//! # Persistence & iCloud Drive Sync
-//! Both the macOS TUI and the iOS app persist notes in the identical
-//! pretty-printed JSON array schema (`notes.json`).
+//! # Local-First Persistence
+//! Each Drift client persists its complete note set (including soft-delete
+//! tombstones) in a pretty-printed JSON array (`notes.json`), written atomically
+//! via `<path>.json.tmp` + `fs::rename`.
 //!
-//! - On macOS, [`icloud_notes_path`] resolves the ubiquity container directory
-//!   matching the iOS app's `iCloud.com.drift.notes` entitlement:
-//!   `~/Library/Mobile Documents/iCloud~com~drift~notes/Documents/notes.json`.
-//! - On iOS, Swift coordinates reads/writes with `NSFileCoordinator` and
-//!   delegates parsing, serialization, and merge logic to [`parse_notes_json`],
-//!   [`serialize_notes_json`], [`format_markdown_export`],
-//!   [`format_json_backup`], and [`merge_json_backup`].
+//! Exports ([`format_markdown_export`], [`format_json_backup`]) automatically
+//! omit soft-deleted tombstones so user-facing backups stay clean.
 
 use crate::model::{Note, extract_tags, format_exact_time, generate_id, seed_notes};
 use chrono::Utc;
@@ -20,32 +16,48 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// iCloud ubiquity container identifier shared between the iOS app entitlements
-/// and the macOS TUI (`--icloud`).
-pub const ICLOUD_CONTAINER_ID: &str = "iCloud.com.drift.notes";
+/// Sidecar sync metadata persisted alongside `notes.json` (at `<notes>.sync.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncCursor {
+    /// Server-assigned RFC 3339 UTC timestamp returned by the most recent
+    /// successful `POST /sync` round-trip.
+    #[serde(rename = "lastSyncAt", default)]
+    pub last_sync_at: Option<String>,
+}
 
-/// Directory name inside `~/Library/Mobile Documents/` corresponding to
-/// [`ICLOUD_CONTAINER_ID`] (Apple replaces `.` with `~`).
-pub const ICLOUD_MOBILE_DOCS_DIR: &str = "iCloud~com~drift~notes";
+/// Derive the sync-cursor sidecar path for a given `notes.json` path.
+pub fn sync_cursor_path(notes_path: &Path) -> PathBuf {
+    let mut name = notes_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "notes.json".into());
+    name.push(".sync.json");
+    notes_path.with_file_name(name)
+}
 
-/// Resolve the macOS iCloud Drive `notes.json` path shared with Drift for iOS.
-///
-/// Returns `None` if `HOME` is unset in the environment.
-pub fn icloud_notes_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Mobile Documents")
-            .join(ICLOUD_MOBILE_DOCS_DIR)
-            .join("Documents")
-            .join("notes.json"),
-    )
+/// Load the saved [`SyncCursor`] sidecar if present, defaulting to `None`.
+pub fn load_sync_cursor(notes_path: &Path) -> SyncCursor {
+    let path = sync_cursor_path(notes_path);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the [`SyncCursor`] sidecar next to `notes_path`.
+pub fn save_sync_cursor(notes_path: &Path, cursor: &SyncCursor) -> io::Result<()> {
+    let path = sync_cursor_path(notes_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let pretty = serde_json::to_string_pretty(cursor)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(path, pretty)
 }
 
 /// Parse a raw JSON string into [`Note`]s, backfilling missing `#tags`.
-///
-/// Returns an empty `Vec` if `raw` is whitespace-only or malformed.
 pub fn parse_notes_json(raw: &str) -> Vec<Note> {
     if raw.trim().is_empty() {
         return Vec::new();
@@ -65,8 +77,7 @@ pub fn serialize_notes_json(notes: &[Note]) -> Result<String, String> {
 }
 
 /// Load notes from `path`, seeding and saving starter notes if `path` does not
-/// yet exist. Creates missing parent directories automatically (useful when
-/// initializing an iCloud Drive `Documents/` folder for the first time).
+/// yet exist.
 pub fn load_notes(path: &Path) -> io::Result<Vec<Note>> {
     if !path.exists() {
         let seeded = seed_notes();
@@ -78,11 +89,7 @@ pub fn load_notes(path: &Path) -> io::Result<Vec<Note>> {
     Ok(parse_notes_json(&raw))
 }
 
-/// Persist `notes` to `path` as pretty-printed JSON.
-///
-/// Creates missing parent directories and writes via a sibling temporary file
-/// (`<path>.json.tmp` -> `<path>`) for crash safety, falling back to a direct
-/// write if atomic rename fails.
+/// Persist `notes` to `path` as pretty-printed JSON via temp-file + rename.
 pub fn save_notes(path: &Path, notes: &[Note]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -100,13 +107,13 @@ pub fn save_notes(path: &Path, notes: &[Note]) -> io::Result<()> {
     fs::write(path, pretty)
 }
 
-/// Format `notes` as a standalone Markdown document suitable for saving to disk
-/// or sharing via the iOS Share Sheet.
+/// Format active (non-deleted) `notes` as a standalone Markdown document.
 pub fn format_markdown_export(notes: &[Note]) -> Result<String, String> {
-    if notes.is_empty() {
+    let active: Vec<&Note> = notes.iter().filter(|n| !n.is_deleted()).collect();
+    if active.is_empty() {
         return Err("No notes to export.".to_string());
     }
-    let body = notes
+    let body = active
         .iter()
         .map(|n| {
             let star = if n.pinned { " ★" } else { "" };
@@ -122,7 +129,7 @@ pub fn format_markdown_export(notes: &[Note]) -> Result<String, String> {
     Ok(format!("{body}\n"))
 }
 
-/// Export `notes` to `drift-notes-{suffix}-{YYYY-MM-DD}.md` inside `dir`.
+/// Export active `notes` to `drift-notes-{suffix}-{YYYY-MM-DD}.md` inside `dir`.
 pub fn export_markdown(notes: &[Note], suffix: &str, dir: &Path) -> Result<PathBuf, String> {
     let body = format_markdown_export(notes)?;
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
@@ -138,21 +145,21 @@ pub fn export_markdown(notes: &[Note], suffix: &str, dir: &Path) -> Result<PathB
 struct JsonBackupOut<'a> {
     #[serde(rename = "exportedAt")]
     exported_at: String,
-    notes: &'a [Note],
+    notes: Vec<&'a Note>,
 }
 
-/// Format all `notes` into a pretty-printed `{ "exportedAt": ..., "notes": [...] }`
-/// JSON backup string.
+/// Format active `notes` into `{ "exportedAt": ..., "notes": [...] }`.
 pub fn format_json_backup(notes: &[Note]) -> Result<String, String> {
+    let active: Vec<&Note> = notes.iter().filter(|n| !n.is_deleted()).collect();
     let payload = JsonBackupOut {
         exported_at: Utc::now().to_rfc3339(),
-        notes,
+        notes: active,
     };
     serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Failed to serialize JSON backup: {e}"))
 }
 
-/// Export all `notes` to `drift-backup-{YYYY-MM-DD}.json` inside `dir`.
+/// Export active `notes` to `drift-backup-{YYYY-MM-DD}.json` inside `dir`.
 pub fn export_json(notes: &[Note], dir: &Path) -> Result<PathBuf, String> {
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
     let filename = format!("drift-backup-{date_str}.json");
@@ -170,8 +177,8 @@ struct IncomingNote {
     pinned: Option<bool>,
     #[serde(rename = "createdAt")]
     created_at: Option<String>,
-    #[serde(rename = "updatedAt")]
-    updated_at: Option<String>,
+    #[serde(rename = "deletedAt")]
+    deleted_at: Option<String>,
 }
 
 /// Supports both bare note arrays (`[...]`) and wrapped backups
@@ -184,7 +191,7 @@ enum IncomingBackup {
 }
 
 /// Parse a raw JSON backup string (`[...]` or `{ "notes": [...] }`) and merge
-/// valid notes into `existing`, returning the number of added notes.
+/// valid active notes into `existing`, returning the number of added notes.
 pub fn merge_json_backup(raw: &str, existing: &mut Vec<Note>) -> Result<usize, String> {
     let parsed: IncomingBackup =
         serde_json::from_str(raw).map_err(|_| "Invalid JSON backup file.".to_string())?;
@@ -197,6 +204,9 @@ pub fn merge_json_backup(raw: &str, existing: &mut Vec<Note>) -> Result<usize, S
     let mut added = 0usize;
 
     for item in incoming {
+        if item.deleted_at.is_some() {
+            continue;
+        }
         let Some(raw_content) = item.content else {
             continue;
         };
@@ -215,7 +225,7 @@ pub fn merge_json_backup(raw: &str, existing: &mut Vec<Note>) -> Result<usize, S
 
         let now = Utc::now().to_rfc3339();
         let created_at = item.created_at.unwrap_or_else(|| now.clone());
-        let updated_at = item.updated_at.unwrap_or_else(|| created_at.clone());
+        let updated_at = now;
         let tags = extract_tags(trimmed);
 
         existing.push(Note {
@@ -225,6 +235,7 @@ pub fn merge_json_backup(raw: &str, existing: &mut Vec<Note>) -> Result<usize, S
             pinned: item.pinned.unwrap_or(false),
             created_at,
             updated_at,
+            deleted_at: None,
         });
         added += 1;
     }

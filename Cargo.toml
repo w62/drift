@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/drift-core"]
+members = [".", "crates/drift-core", "crates/drift-sync"]
 resolver = "2"
 
 [package]
@@ -11,6 +11,6 @@ edition = "2024"
 arboard = "3"
 chrono = { version = "0.4", features = ["serde"] }
 crossterm = "0.28"
-drift-core = { path = "crates/drift-core" }
+drift-core = { path = "crates/drift-core", features = ["http-sync"] }
 ratatui = "0.29"
 unicode-width = "0.2"
