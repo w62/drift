@@ -19,6 +19,7 @@ Drift is a pure-Rust, local-first fragmented notes system composed of three work
 7. [Keyboard Shortcuts](#keyboard-shortcuts)
 8. [Deployment & Multi-Device Sync Guide](#deployment--multi-device-sync-guide)
 9. [Development, Testing & Rustdoc](#development-testing--rustdoc)
+10. [Development Workflow (`agy` CLI)](#development-workflow-agy-cli)
 
 ---
 
@@ -417,4 +418,62 @@ cargo doc --workspace --no-deps --document-private-items --open
 
 # Build optimized release binaries (target/release/drift and target/release/drift-sync)
 cargo build --workspace --release
+```
+
+---
+
+## Development Workflow (`agy` CLI)
+
+Step-by-step procedures for ending a session, resuming work on Drift, or switching to another project with the Antigravity CLI (`agy`).
+
+### 1. Ending a Session Safely
+All source files, tests, and documentation changes are already written to disk. To exit the `agy` terminal session:
+- Type `/exit` or `/quit`, **or**
+- Press `Ctrl+D` twice.
+
+### 2. Continuing Work on Drift Later
+
+#### Resume your most recent conversation in this directory
+```zsh
+cd /Users/william/projects/drift
+agy -c
+```
+
+#### Resume a specific past conversation by ID
+If you started other conversations in between, list saved conversations and resume the one you want:
+```zsh
+cd /Users/william/projects/drift
+agy conversations list
+agy -r <conversation-id>
+```
+
+#### Start a brand-new conversation on Drift
+```zsh
+cd /Users/william/projects/drift
+agy
+```
+All architecture details live in this `README.md` and inline Rustdoc, so a new conversation can pick up immediately from the workspace.
+
+### 3. Working on Another Project in Another Directory
+
+#### Switch to a separate project (Recommended)
+Exit the current session (or open a new terminal tab — multiple `agy` sessions can run in parallel), move to the other repository, and launch `agy`:
+```zsh
+cd /path/to/other-project
+agy
+```
+
+#### Access multiple directories in a single session
+Pass `--add-dir` (repeatable) to include additional directories in the same workspace:
+```zsh
+agy --add-dir /path/to/other-project
+```
+
+### 4. Starting Drift Services When Resuming Development
+```zsh
+# Terminal 1: start the sync server
+cargo run -p drift-sync -- --bind 127.0.0.1:8787 --token my-secret
+
+# Terminal 2: launch the TUI connected to drift-sync
+cargo run -- --sync-url http://127.0.0.1:8787 --sync-token my-secret
 ```
